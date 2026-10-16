@@ -1,0 +1,52 @@
+# ============================================================
+# 智能备考系统 · 依赖清单
+# 版本按当前可运行环境（.venv, Python 3.12.5）实测固定
+# ============================================================
+# 安装：  .venv\Scripts\python.exe -m pip install -r requirements.txt
+
+# ---------- 必需：核心链路 ----------
+python-docx==1.2.0            # Word 教材/真题解析（段落 + 表格，含样式层级）
+pdfplumber==0.11.10           # PDF 文本与表格提取
+pypdf==6.16.2                 # PDF 备用解析（pdfplumber 失败时兜底）
+openai==3.3.1                 # DeepSeek 走 OpenAI 兼容接口
+python-dotenv==1.2.3          # 读取 .env
+numpy==2.5.2
+
+# ---------- 必需：向量库与本地 embedding（零 API 费用） ----------
+chromadb==1.5.9
+langchain-chroma==1.1.0
+langchain-community==0.4.2
+langchain-core==1.6.0
+sentence-transformers==6.0.1  # 本地中文/多语 embedding，首次使用下载模型
+
+# ---------- 推荐：中文分词（显著提升 BM25 检索准确性） ----------
+# 未安装时会自动退化为「中文 bigram/trigram」分词，功能不受影响、精度略降。
+jieba==0.42.1
+
+# ---------- 可选：Web 层（FastAPI） ----------
+# 不装也能用 CLI 全功能；装了才有 `python -m src.api.app` 与 /docs。
+fastapi==0.143.0
+starlette==1.7.0
+uvicorn==0.52.4               # ASGI 服务器
+python-multipart==0.0.32      # 文件上传（/api/probe、/api/ingest）
+jinja2==3.1.6                 # Web 页面模板
+httpx==0.28.1                 # TestClient 依赖（跑 tests/test_api.py 需要）
+
+# ---------- 可选：扫描件 PDF 的 OCR ----------
+# 还需另外安装 Tesseract-OCR 与 Poppler，并通过环境变量指定路径。
+# 见 README「扫描件 OCR」一节。未安装时仅影响扫描版 PDF。
+pytesseract==0.3.13
+pdf2image==1.17.0
+
+# ---------- 可选：进度显示 ----------
+tqdm==4.70.0
+
+# ============================================================
+# 说明
+# ============================================================
+# 1) 旧版 requirements 固定了 openai==1.6.1 / chromadb==0.4.22 /
+#    numpy==1.24.3 等，与当前环境实际版本差距很大，会导致安装即失败；
+#    此处改为与实测环境一致的版本。
+# 2) 旧版声明了 pandas 但代码从未使用（仅 pdfplumber 的可选依赖），已移除。
+# 3) 旧版遗漏了 pypdf / pytesseract / pdf2image / langchain-* /
+#    sentence-transformers，别人按旧清单无法跑通。

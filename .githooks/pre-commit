@@ -1,0 +1,52 @@
+#!/bin/sh
+# ============================================================
+# pre-commit 钩子：阻止把密钥/敏感文件提交进版本库
+# ------------------------------------------------------------
+# 这是 .gitignore 之外的第二道防线 —— .gitignore 只能挡住"从未被跟踪"
+# 的文件；一旦用 `git add -f` 或误操作把 .env 加入暂存区，它就不起作用了。
+#
+# 启用方式（在仓库根目录执行一次）：
+#     git config core.hooksPath .githooks
+#
+# 紧急情况下确实需要绕过：
+#     ALLOW_SECRET_COMMIT=1 git commit ...
+# ============================================================
+
+if [ "$ALLOW_SECRET_COMMIT" = "1" ]; then
+    echo "⚠️  已按 ALLOW_SECRET_COMMIT=1 跳过密钥检查"
+    exit 0
+fi
+
+fail=0
+
+# 1) 禁止提交 .env 及各类凭据文件
+blocked=$(git diff --cached --name-only --diff-filter=ACM \
+    | grep -E '(^|/)\.env$|(^|/)\.env\.[^/]+$|\.pem$|\.key$|(^|/)secrets\.json$|(^|/)credentials\.json$' \
+    | grep -v '\.env\.example$')
+
+if [ -n "$blocked" ]; then
+    echo "❌ 检测到禁止提交的敏感文件："
+    echo "$blocked" | sed 's/^/     /'
+    fail=1
+fi
+
+# 2) 扫描暂存内容中的常见密钥形态
+hits=$(git diff --cached -U0 --diff-filter=ACM \
+    | grep -E '^\+' \
+    | grep -vE '^\+\+\+' \
+    | grep -nE 'sk-[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY-----')
+
+if [ -n "$hits" ]; then
+    echo "❌ 检测到疑似密钥内容："
+    echo "$hits" | sed 's/^/     /'
+    fail=1
+fi
+
+if [ "$fail" = "1" ]; then
+    echo ""
+    echo "提交已被阻止。请把密钥移到 .env（该文件不会入库）。"
+    echo "确需强行提交：ALLOW_SECRET_COMMIT=1 git commit ..."
+    exit 1
+fi
+
+exit 0

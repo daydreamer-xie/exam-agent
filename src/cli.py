@@ -1,0 +1,559 @@
+# src/cli.py
+"""
+统一命令行入口
+
+用法示例：
+    # 1. 把旧版扁平数据迁移到「证书/科目」分层布局
+    python -m src.cli migrate
+
+    # 2. 构建某证书（可只建一个科目）的教材分块与真题结构化数据
+    python -m src.cli build --cert 一建
+    python -m src.cli build --cert 一建 --subject 管理
+
+    # 3. 查看数据库分层与完备度
+    python -m src.cli layout
+    python -m src.cli status
+
+    # 4. 检索教材（验证检索准确性）
+    python -m src.cli retrieve --cert 一建 --subject 管理 -q "网络计划关键线路" -k 5
+
+    # 5. 考点预测（--no-llm 只用统计基线，不产生 API 费用）
+    python -m src.cli predict --cert 一建 --subject 管理
+    python -m src.cli predict --cert 一建 --subject 管理 --no-llm --target-year 2026
+
+    # 6. 水平测评（交互答题，也可 --auto 用模拟答案跑通流程）
+    python -m src.cli evaluate --cert 一建 --subject 管理 -n 10
+    python -m src.cli evaluate --cert 一建 --subject 管理 -n 10 --auto
+
+    # 7. 学习计划
+    python -m src.cli plan --cert 一建 --subject 管理 --daily-hours 3 --days 90
+
+    # 8. 一键跑全流程（预测 -> 测评 -> 计划）
+    python -m src.cli full --cert 一建 --subject 管理 --daily-hours 3 --days 90
+
+    # 9. 列出已登记的证书类型
+    python -m src.cli certs
+
+    # 10. 启动 Web API 服务
+    python -m src.cli serve --host 127.0.0.1 --port 8000
+
+所有命令都支持 --cert/--subject 接受 id、全称或简称（如 yijian / 一建 / 一级建造师）。
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from config import Config  # noqa: E402
+from src.agents.base import load_exam_questions, save_json  # noqa: E402
+from src.certificates import (  # noqa: E402
+    all_certificates,
+    get_certificate,
+    resolve,
+)
+
+
+def _add_common(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--cert", default=Config.DEFAULT_CERTIFICATE,
+                   help="证书类型：id/全称/简称，如 yijian / 一建 / 一级建造师")
+    p.add_argument("--subject", default=None,
+                   help="科目：id/名称，如 management / 管理")
+
+
+def _resolve(args) -> tuple:
+    return resolve(args.cert, args.subject)
+
+
+# ----------------------------------------------------------------------
+# 命令实现
+# ----------------------------------------------------------------------
+def cmd_certs(args) -> int:
+    print("\n" + "=" * 74)
+    print("📋 已登记的证书类型")
+    print("=" * 74)
+    for cert in all_certificates():
+        print(f"\n  {cert.id}（{cert.name}／{cert.short_name}）")
+        print(f"    科目：{', '.join(f'{s.id}={s.name}' for s in cert.subjects)}")
+        if cert.notes:
+            print(f"    说明：{cert.notes}")
+    return 0
+
+
+def cmd_migrate(args) -> int:
+    from src.library import migrate_legacy_layout
+
+    migrate_legacy_layout(dry_run=args.dry_run, move=args.move)
+    return 0
+
+
+def cmd_build(args) -> int:
+    from src.library import build_library, print_status
+
+    results = build_library(args.cert, args.subject, force=args.force)
+    if not results:
+        print("⚠️ 没有可构建的数据。请先执行 python -m src.cli migrate，"
+              "或把文件放入 data/<证书>/<科目>/raw/{textbook,exams}/")
+        return 1
+    print_status()
+
+    if args.vector:
+        from src.loaders.rag.vector_store import build_textbook_vector_store
+
+        for st in results:
+            if st.chunks:
+                print(f"\n🧠 构建向量库：{st.certificate.id}/{st.subject.id}")
+                build_textbook_vector_store(
+                    st.certificate.id, st.subject.id, force_rebuild=args.force
+                )
+    return 0
+
+
+def cmd_layout(args) -> int:
+    from src.library import print_layout
+
+    print_layout()
+    return 0
+
+
+def cmd_status(args) -> int:
+    from src.library import print_status
+
+    print_status()
+    return 0
+
+
+def cmd_retrieve(args) -> int:
+    from src.loaders.rag.retriever import HybridRetriever
+
+    cert, subj = _resolve(args)
+    r = HybridRetriever(cert.id, subj.id, enable_vector=args.vector)
+    if not r.chunks:
+        print(f"❌ {cert.name}/{subj.name} 尚无教材分块，请先 build")
+        return 1
+    print(f"\n🔍 在 {cert.name}/{subj.name}（{len(r.chunks)} 块）中检索：{args.query}")
+    hits = r.search(args.query, top_k=args.k, chapter=args.chapter)
+    if not hits:
+        print("   （无匹配结果）")
+        return 0
+    for i, h in enumerate(hits, 1):
+        print(f"\n[{i}] rrf={h.score:.4f} kw={h.keyword_score:.3f} "
+              f"vec={h.vector_score:.3f} 来源={h.source}")
+        print(f"    章节：{h.metadata.get('breadcrumb') or h.metadata.get('chapter')}")
+        print(f"    章节对齐：{h.metadata.get('chapter') is not None}")
+        print(f"    内容：{h.content[:220]}...")
+    return 0
+
+
+def cmd_predict(args) -> int:
+    from src.agents.predictor import PredictorAgent
+
+    cert, subj = _resolve(args)
+    agent = PredictorAgent(use_llm=not args.no_llm)
+    result = agent.predict(cert, subj, target_year=args.target_year)
+    if "error" in result:
+        return 1
+    agent.save_prediction(result)
+
+    print("\n" + "=" * 74)
+    print(f"📋 {result['target_year']} 年考点预测（{result['generated_by']}）")
+    print("=" * 74)
+    for warning in result.get("data_warnings") or []:
+        print(f"  ⚠️ {warning}")
+    for p in result["predictions"][:10]:
+        if isinstance(p, dict):
+            print(f"  [{p.get('probability','?')}] {p.get('topic','')}"
+                  f"  (章节：{p.get('chapter','')})")
+            if p.get("reason"):
+                print(f"       理由：{str(p['reason'])[:110]}")
+            if p.get("evidence_quote"):
+                print(f"       教材依据：{str(p['evidence_quote'])[:90]}")
+    if result.get("priority"):
+        print("\n  优先级：" + " > ".join(map(str, result["priority"][:8])))
+    if args.show_usage:
+        print(f"\n  大模型用量：{result.get('usage')}")
+    return 0
+
+
+def cmd_evaluate(args) -> int:
+    from src.agents.evaluator import UserEvaluator
+
+    cert, subj = _resolve(args)
+    ev = UserEvaluator(cert, subj, seed=args.seed)
+    test = ev.generate_test(args.num, strategy=args.strategy)
+    if not test:
+        return 1
+
+    answers: List[Dict[str, Any]] = []
+    if args.auto:
+        # 模拟：一半用正确答案，一半故意答错，便于验证链路
+        for i, q in enumerate(test):
+            ua = q["answer"] if i % 2 == 0 else "X"
+            answers.append({"question_uid": q["_uid"], "user_answer": ua})
+        print(f"\n🤖 --auto 模式：模拟作答 {len(test)} 题（一半正确）")
+    else:
+        print(f"\n📝 请作答以下 {len(test)} 题（直接输入选项字母，如 A 或 ABC）\n")
+        for i, q in enumerate(test, 1):
+            print(f"{i}. [{q.get('year')}年 {q.get('type')}] {q.get('content','')}")
+            for o in q.get("options", []):
+                print(f"     {o['label']}. {o['text']}")
+            ua = input("   你的答案: ").strip().upper()
+            answers.append({"question_uid": q["_uid"], "user_answer": ua})
+
+    result = ev.evaluate(answers)
+    ev.save_result(result)
+
+    print("\n" + "=" * 74)
+    print(f"📊 测评结果：{result['score']} 分（{result['level']}）")
+    print("=" * 74)
+    print(f"  正确 {result['correct']}/{result['total_questions']}")
+    if result["weak_points"]:
+        print("  薄弱章节：")
+        for w in result["weak_points"]:
+            print(f"     {w['wrong']:2d} 题错  {w['chapter']}")
+    if args.show_details:
+        print("\n  逐题明细：")
+        for d in result["details"]:
+            mark = "✅" if d["is_correct"] else "❌"
+            print(f"   {mark} {d.get('year')}年#{d.get('index')} "
+                  f"你的={d['user_answer']} 正确={d['correct_answer']} "
+                  f"章节={d.get('chapter')}")
+    return 0
+
+
+def cmd_plan(args) -> int:
+    from src.agents.planner import StudyPlanner
+
+    cert, subj = _resolve(args)
+    prediction = None
+    pred_path = Config.prediction_path(cert.id, subj.id)
+    if pred_path.exists():
+        with open(pred_path, "r", encoding="utf-8") as f:
+            prediction = json.load(f)
+        print(f"📖 已加载预测结果：{pred_path}")
+    else:
+        print(f"ℹ️ 未找到预测结果（{pred_path}），将只用测评结果制定计划")
+
+    evaluation = None
+    eval_path = Config.evaluation_path(cert.id, subj.id)
+    if eval_path.exists():
+        with open(eval_path, "r", encoding="utf-8") as f:
+            evaluation = json.load(f)
+        print(f"📖 已加载测评结果：{eval_path}")
+    else:
+        print(f"ℹ️ 未找到测评结果（{eval_path}），将按用户画像制定计划")
+
+    planner = StudyPlanner(use_llm=not args.no_llm)
+    result = planner.create_plan(
+        cert,
+        subj,
+        user_profile={"daily_hours": args.daily_hours, "days_to_exam": args.days},
+        prediction=prediction,
+        evaluation=evaluation,
+    )
+    planner.save_plan(result)
+
+    print("\n" + "=" * 74)
+    print(f"📚 学习计划（{result['generated_by']}）")
+    print("=" * 74)
+    print(f"  水平 {result['user_level']}｜每日 {result['daily_hours']}h"
+          f"｜{result['days_to_exam']} 天｜共 {result['total_hours']:.0f}h")
+    for ph in result["plan"].get("phases", []):
+        print(f"\n  ◆ {ph.get('phase')}（{ph.get('days')} 天 / {ph.get('hours')}h）"
+              f"：{ph.get('goal','')}")
+        for t in (ph.get("tasks") or [])[:6]:
+            extra = t.get("action") or ""
+            print(f"      [{t.get('priority','中')}] "
+                  f"{str(t.get('chapter'))[:34]} "
+                  f"{t.get('minutes_per_day','?')} 分钟/天 {extra[:50]}")
+    if result["plan"].get("notes"):
+        print(f"\n  说明：{result['plan']['notes'][:200]}")
+    return 0
+
+
+def cmd_ask(args) -> int:
+    """基于教材检索回答问题（可核验出处）"""
+    from src.answer import AnswerAgent
+
+    cert, subj = _resolve(args)
+    agent = AnswerAgent(
+        cert.id, subj.id, use_llm=not args.no_llm, enable_vector=args.vector
+    )
+    if not agent.retriever.chunks:
+        print(f"❌ {cert.name}/{subj.name} 尚无教材分块，请先 build")
+        return 1
+
+    result = agent.answer(args.query, top_k=args.k)
+    print("\n" + "=" * 74)
+    print(f"❓ {args.query}")
+    print("=" * 74)
+    print(result["answer"])
+    if result.get("visual_note"):
+        print(f"\n📌 {result['visual_note']}")
+    if result.get("citations"):
+        print("\n📎 引用出处：")
+        for c in result["citations"]:
+            print(f"   [{c['index']}]（{c['type']}）{c.get('breadcrumb') or c.get('chapter')}"
+                  f"　相关度 {c['score']:.4f}")
+    print(f"\n生成方式：{result.get('generated_by')}")
+    if args.show_usage and result.get("usage"):
+        print(f"大模型用量：{result['usage']}")
+    return 0
+
+
+def cmd_probe(args) -> int:
+    """入库前预检：探测文档结构/是否扫描件"""
+    import json
+
+    from src.loaders.universal_loader import probe_document
+
+    targets: List[str] = list(args.files or [])
+    if args.dir:
+        d = Path(args.dir)
+        if not d.is_dir():
+            print(f"❌ 目录不存在：{d}")
+            return 1
+        from src.loaders.universal_loader import SUPPORTED_SUFFIXES
+
+        targets += [
+            str(p)
+            for p in sorted(d.iterdir())
+            if p.is_file() and p.suffix.lower() in SUPPORTED_SUFFIXES
+        ]
+    if not targets:
+        print("❌ 请提供文件或 --dir 目录")
+        return 1
+
+    rows = []
+    for t in targets:
+        try:
+            rows.append(probe_document(t))
+        except Exception as exc:  # noqa: BLE001
+            rows.append({"file": t, "error": str(exc)})
+
+    print("\n" + "=" * 88)
+    print("🔎 文档预检")
+    print("=" * 88)
+    for r in rows:
+        if r.get("error"):
+            print(f"  ❌ {r['file']}: {r['error']}")
+            continue
+        kind = r.get("kind", "?")
+        if kind == "docx-structured":
+            print(f"  📄 {r['file']}: 段落 {r.get('paragraphs', 0)}｜"
+                  f"表格 {r.get('tables', 0)}｜图片 {r.get('images', 0)}｜"
+                  f"{r.get('chars', 0)} 字符")
+        elif kind == "pdf":
+            flag = "⚠️ 扫描件" if r.get("is_scanned") else "✅ 有文本层"
+            print(f"  📕 {r['file']}: {r.get('pages', 0)} 页｜"
+                  f"每页均 {r.get('avg_chars_per_page', 0)} 字符｜{flag}")
+            if r.get("is_scanned") and not r.get("ocr_available"):
+                print(f"      OCR 不可用：{r.get('ocr_note')}")
+        elif kind == "image":
+            print(f"  🖼️ {r['file']}: 图片（OCR "
+                  f"{'可用' if r.get('ocr_available') else '不可用'}）")
+        else:
+            print(f"  📝 {r['file']}: {r.get('text_chars', 0)} 字符")
+    if args.json:
+        print(json.dumps(rows, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_serve(args) -> int:
+    """启动 Web API 服务（uvicorn）"""
+    try:
+        import uvicorn
+    except ImportError:
+        print("❌ 未安装 uvicorn，请执行：pip install uvicorn")
+        return 1
+
+    from src.api.app import create_app
+
+    app = create_app()
+    host = args.host
+    port = args.port
+    print("\n" + "=" * 74)
+    print(f"🚀 启动 Web API：http://{host}:{port}")
+    print(f"   接口文档：http://{host}:{port}/docs")
+    print(f"   健康检查：http://{host}:{port}/health")
+    print("=" * 74)
+    uvicorn.run(
+        app,
+        host=host,
+        port=port,
+        reload=args.reload,
+        log_level=args.log_level,
+    )
+    return 0
+
+
+def cmd_full(args) -> int:
+    """一键跑通：预测 -> 测评 -> 计划"""
+    print("\n" + "#" * 74)
+    print(f"# 全流程：{args.cert} / {args.subject}")
+    print("#" * 74)
+
+    print("\n>>> 步骤 1/3：考点预测")
+    rc = cmd_predict(args)
+    if rc != 0:
+        print("⚠️ 预测未完成，继续尝试后续步骤")
+
+    print("\n>>> 步骤 2/3：水平测评")
+    rc = cmd_evaluate(args)
+    if rc != 0:
+        print("⚠️ 测评未完成，计划将按用户画像生成")
+
+    print("\n>>> 步骤 3/3：学习计划")
+    return cmd_plan(args)
+
+
+# ----------------------------------------------------------------------
+# 参数
+# ----------------------------------------------------------------------
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="exam-agent",
+        description="考证智能备考系统（多证书 / 教材约束预测 / 个性化计划）",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=__doc__,
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    # certs
+    p = sub.add_parser("certs", help="列出已登记的证书类型")
+    p.set_defaults(func=cmd_certs)
+
+    # migrate
+    p = sub.add_parser("migrate", help="把旧版扁平数据迁移到证书/科目分层布局")
+    p.add_argument("--dry-run", action="store_true", help="只打印不落盘")
+    p.add_argument("--move", action="store_true", help="移动而非复制（会清空旧目录）")
+    p.set_defaults(func=cmd_migrate)
+
+    # build
+    p = sub.add_parser("build", help="构建教材分块与真题结构化数据")
+    _add_common(p)
+    p.add_argument("--force", action="store_true", help="强制重建")
+    p.add_argument("--vector", action="store_true",
+                   help="同时构建向量库（需本地 embedding 模型，较慢）")
+    p.set_defaults(func=cmd_build)
+
+    # layout / status
+    p = sub.add_parser("layout", help="打印数据分层结构")
+    p.set_defaults(func=cmd_layout)
+    p = sub.add_parser("status", help="查看各证书/科目数据完备度")
+    p.set_defaults(func=cmd_status)
+
+    # retrieve
+    p = sub.add_parser("retrieve", help="检索教材（验证检索准确性）")
+    _add_common(p)
+    p.add_argument("-q", "--query", required=True, help="查询内容")
+    p.add_argument("-k", type=int, default=5, help="返回条数")
+    p.add_argument("--chapter", default=None, help="限定章节（子串匹配）")
+    p.add_argument("--vector", action="store_true", help="启用向量检索（混合）")
+    p.set_defaults(func=cmd_retrieve)
+
+    # ask
+    p = sub.add_parser("ask", help="基于教材检索回答问题（带出处）")
+    _add_common(p)
+    p.add_argument("-q", "--query", required=True, help="问题")
+    p.add_argument("-k", type=int, default=6, help="证据条数")
+    p.add_argument("--no-llm", action="store_true", help="只用证据摘要，不调用大模型")
+    p.add_argument("--vector", action="store_true", help="启用向量检索")
+    p.add_argument("--show-usage", action="store_true")
+    p.set_defaults(func=cmd_ask)
+
+    # probe
+    p = sub.add_parser("probe", help="入库前预检文档（结构/是否扫描件/OCR 可用性）")
+    p.add_argument("files", nargs="*", help="要预检的文件")
+    p.add_argument("--dir", default=None, help="预检整个目录")
+    p.add_argument("--json", action="store_true", help="输出 JSON")
+    p.set_defaults(func=cmd_probe)
+
+    # predict
+    p = sub.add_parser("predict", help="考点预测")
+    _add_common(p)
+    p.add_argument("--target-year", type=int, default=None, help="预测目标年份")
+    p.add_argument("--no-llm", action="store_true", help="只用统计基线，不调用大模型")
+    p.add_argument("--show-usage", action="store_true", help="显示大模型用量")
+    p.set_defaults(func=cmd_predict)
+
+    # evaluate
+    p = sub.add_parser("evaluate", help="水平测评")
+    _add_common(p)
+    p.add_argument("-n", "--num", type=int, default=10, help="抽题数量")
+    p.add_argument("--strategy", choices=["stratified", "recent", "random"],
+                   default="stratified", help="抽题策略")
+    p.add_argument("--auto", action="store_true", help="用模拟答案跑通流程")
+    p.add_argument("--seed", type=int, default=None, help="随机种子（可复现）")
+    p.add_argument("--show-details", action="store_true", help="显示逐题明细")
+    p.set_defaults(func=cmd_evaluate)
+
+    # plan
+    p = sub.add_parser("plan", help="制定学习计划")
+    _add_common(p)
+    p.add_argument("--daily-hours", type=float, default=2.0, help="每日可用小时")
+    p.add_argument("--days", type=int, default=60, help="距考试天数")
+    p.add_argument("--no-llm", action="store_true", help="不调用大模型")
+    p.set_defaults(func=cmd_plan)
+
+    # full
+    p = sub.add_parser("full", help="一键跑通 预测 -> 测评 -> 计划")
+    _add_common(p)
+    p.add_argument("--target-year", type=int, default=None)
+    p.add_argument("--no-llm", action="store_true")
+    p.add_argument("--show-usage", action="store_true")
+    p.add_argument("-n", "--num", type=int, default=10)
+    p.add_argument("--strategy", choices=["stratified", "recent", "random"],
+                   default="stratified")
+    p.add_argument("--auto", action="store_true", default=True,
+                   help="全流程默认使用模拟答案")
+    p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--show-details", action="store_true")
+    p.add_argument("--daily-hours", type=float, default=2.0)
+    p.add_argument("--days", type=int, default=60)
+    p.set_defaults(func=cmd_full)
+
+    # serve
+    p = sub.add_parser("serve", help="启动 Web API 服务（uvicorn）")
+    p.add_argument("--host", default="127.0.0.1", help="监听地址（默认本机）")
+    p.add_argument("--port", type=int, default=8000, help="监听端口")
+    p.add_argument("--reload", action="store_true", help="代码变更自动重载（开发用）")
+    p.add_argument("--log-level", default="info",
+                   choices=["critical", "error", "warning", "info", "debug", "trace"])
+    p.set_defaults(func=cmd_serve)
+
+    return parser
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    # full 复用 predict/evaluate/plan 的参数，缺少的补默认值
+    for attr, default in (
+        ("target_year", None), ("no_llm", False), ("show_usage", False),
+        ("num", 10), ("strategy", "stratified"), ("auto", True),
+        ("seed", 42), ("show_details", False), ("daily_hours", 2.0), ("days", 60),
+        ("vector", False), ("chapter", None), ("query", None), ("k", 5),
+        ("force", False), ("dry_run", False), ("move", False),
+        ("host", "127.0.0.1"), ("port", 8000), ("reload", False),
+        ("log_level", "info"),
+    ):
+        if not hasattr(args, attr):
+            setattr(args, attr, default)
+    try:
+        return args.func(args)
+    except ValueError as exc:
+        print(f"❌ {exc}")
+        return 2
+    except KeyboardInterrupt:
+        print("\n已取消")
+        return 130
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

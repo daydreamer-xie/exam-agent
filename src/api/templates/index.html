@@ -1,0 +1,1100 @@
+<!DOCTYPE html>
+<!--
+  考证智能备考系统 · 轻量 Web 界面
+
+  设计取舍：
+    - 单文件 + 原生 JS，无 npm/构建链，部署只需一个 Python 进程；
+    - 所有数据走同源 /api/*，接口契约由 FastAPI 校验；
+    - 关键结果都显示"出处/依据"，与后端"可核验"的设计保持一致。
+-->
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>考证智能备考系统</title>
+<style>
+  :root{
+    --bg:#f6f7f9; --card:#fff; --line:#e3e6ea; --ink:#1f2328; --muted:#656d76;
+    --accent:#2563eb; --accent-soft:#eff4ff; --ok:#1a7f37; --warn:#9a6700; --err:#cf222e;
+    --radius:10px;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--ink);
+       font:15px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif}
+  header{background:var(--card);border-bottom:1px solid var(--line);padding:14px 22px;
+         display:flex;align-items:center;gap:14px;flex-wrap:wrap;position:sticky;top:0;z-index:10}
+  header h1{font-size:17px;margin:0;font-weight:600}
+  .badge{font-size:12px;padding:2px 8px;border-radius:20px;background:var(--accent-soft);color:var(--accent)}
+  .badge.warn{background:#fff8e5;color:var(--warn)}
+  .spacer{flex:1}
+  .banner{background:#fff8e5;border:1px solid #f0d999;color:#6b4e00;border-radius:8px;
+          padding:10px 14px;margin-bottom:14px;font-size:14px;line-height:1.7}
+  .banner code{background:#fff;border:1px solid #e3d7b0;border-radius:4px;padding:1px 6px}
+  .banner button{margin-left:8px}
+  main{max-width:1020px;margin:0 auto;padding:20px}
+  nav.tabs{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:16px}
+  nav.tabs button{border:1px solid var(--line);background:var(--card);color:var(--muted);
+    padding:7px 14px;border-radius:20px;cursor:pointer;font-size:14px}
+  nav.tabs button.active{background:var(--accent);border-color:var(--accent);color:#fff}
+  section{display:none}
+  section.active{display:block}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);
+        padding:16px;margin-bottom:14px}
+  .card h3{margin:0 0 10px;font-size:15px}
+  label{display:block;font-size:13px;color:var(--muted);margin:10px 0 4px}
+  select,input[type=text],input[type=number],textarea{
+    width:100%;padding:8px 10px;border:1px solid var(--line);border-radius:8px;
+    font:inherit;background:#fff;color:var(--ink)}
+  textarea{min-height:72px;resize:vertical}
+  .row{display:flex;gap:10px;flex-wrap:wrap}
+  .row>*{flex:1;min-width:130px}
+  button.primary{background:var(--accent);color:#fff;border:none;padding:9px 18px;
+    border-radius:8px;cursor:pointer;font:inherit;font-weight:500}
+  button.primary:disabled{opacity:.55;cursor:not-allowed}
+  button.ghost{background:#fff;border:1px solid var(--line);padding:8px 14px;
+    border-radius:8px;cursor:pointer;font:inherit}
+  pre{background:#f6f8fa;border:1px solid var(--line);border-radius:8px;padding:12px;
+      overflow:auto;font-size:13px;line-height:1.55;white-space:pre-wrap;word-break:break-word}
+  .muted{color:var(--muted);font-size:13px}
+  .status-line{display:flex;align-items:center;gap:8px;margin-top:10px;font-size:14px}
+  .spinner{width:14px;height:14px;border:2px solid var(--line);border-top-color:var(--accent);
+           border-radius:50%;animation:spin .8s linear infinite;display:none}
+  .spinner.on{display:inline-block}
+  @keyframes spin{to{transform:rotate(360deg)}}
+  .err{color:var(--err);background:#fff5f5;border:1px solid #ffd7d5;border-radius:8px;padding:10px}
+  table{width:100%;border-collapse:collapse;font-size:14px}
+  th,td{border-bottom:1px solid var(--line);padding:7px 8px;text-align:left;vertical-align:top}
+  th{color:var(--muted);font-weight:500;font-size:13px}
+  .chip{display:inline-block;font-size:12px;padding:1px 7px;border-radius:6px;
+        background:var(--accent-soft);color:var(--accent);margin-right:5px}
+  .chip.table{background:#eaf7ee;color:var(--ok)}
+  .chip.image{background:#fff4e5;color:var(--warn)}
+  .q{border:1px solid var(--line);border-radius:8px;padding:12px;margin-bottom:10px}
+  .opt{margin:4px 0;font-size:14px}
+  .opt label{display:inline;margin:0;color:var(--ink);font-size:14px}
+  .opt input{margin-right:6px}
+  details{margin-top:8px}
+  summary{cursor:pointer;color:var(--accent);font-size:13px}
+</style>
+</head>
+<body>
+<header>
+  <h1>🎓 考证智能备考系统</h1>
+  <span class="badge" id="versionBadge">v{{ version }}</span>
+  <span class="badge {% if not llm_ready %}warn{% endif %}" id="llmBadge">
+    {% if llm_ready %}大模型已就绪{% else %}大模型未配置（可关闭 LLM 使用）{% endif %}
+  </span>
+  <span class="spacer"></span>
+  <a class="muted" href="/docs" target="_blank">接口文档 /docs</a>
+</header>
+
+<main>
+  <!-- API 连接状态：直接双击打开 HTML 时给出明确指引，而不是让前端报
+       "Failed to parse URL from /api/status" 这种看不懂的错误 -->
+  <div id="apibanner" class="banner" style="display:none">
+    <b>无法连接 API</b>：当前页面是以 <code id="protoLabel">file://</code> 方式打开的，
+    浏览器的相对地址 <code>/api/*</code> 在此协议下无法解析（这正是
+    <i>Failed to parse URL</i> 的原因）。
+    请改用服务器地址打开，或在此指定 API 地址：
+    <br>
+    <input type="text" id="apiBaseInput" placeholder="http://127.0.0.1:8000"
+           style="max-width:280px;display:inline-block;margin-top:6px">
+    <button class="ghost" id="apiBaseSave">保存并重连</button>
+    <button class="ghost" id="apiBaseClear">清除</button>
+    <div class="muted" style="margin-top:6px">
+      正确启动方式：<code>python -m src.api.app --port 8000</code>
+      然后访问 <code>http://127.0.0.1:8000/</code>
+    </div>
+  </div>
+
+  <nav class="tabs" id="tabs">
+    <button data-tab="overview" class="active">概览</button>
+    <button data-tab="ask">教材问答</button>
+    <button data-tab="retrieve">检索</button>
+    <button data-tab="predict">考点预测</button>
+    <button data-tab="evaluate">水平测评</button>
+    <button data-tab="plan">学习计划</button>
+    <button data-tab="progress">学习进度</button>
+    <button data-tab="ingest">文档入库</button>
+  </nav>
+
+  <!-- 公共：用户 + 证书/科目选择 -->
+  <div class="card">
+    <div class="row">
+      <div>
+        <label>学习者</label>
+        <select id="userSelect"></select>
+      </div>
+      <div>
+        <label>证书类型</label>
+        <select id="certSelect"></select>
+      </div>
+      <div>
+        <label>科目</label>
+        <select id="subjectSelect"></select>
+      </div>
+    </div>
+    <div class="row" style="margin-top:8px">
+      <div>
+        <label>启用向量检索（需已构建向量库）</label>
+        <select id="vectorSelect">
+          <option value="false">否（BM25 关键词，快）</option>
+          <option value="true">是（混合检索）</option>
+        </select>
+      </div>
+      <div>
+        <label>新建学习者</label>
+        <div style="display:flex;gap:6px">
+          <input type="text" id="newUserName" placeholder="昵称">
+          <button class="ghost" id="newUserBtn" style="white-space:nowrap">创建</button>
+        </div>
+      </div>
+    </div>
+    <div class="muted" id="userHint" style="margin-top:8px"></div>
+  </div>
+
+  <!-- 概览 -->
+  <section id="tab-overview" class="active">
+    <div class="card">
+      <h3>数据库完备度</h3>
+      <div id="statusBox" class="muted">加载中…</div>
+    </div>
+    <div class="card">
+      <h3>说明</h3>
+      <p class="muted">
+        所有回答都**严格限定在检索到的教材证据内**；证据不足时会明确说明"未找到依据"，
+        不会编造。涉及图表/表格的问题会提示需结合原表核对。
+        关闭大模型（勾选"仅用证据"）可零 API 费用运行。
+      </p>
+    </div>
+  </section>
+
+  <!-- 问答 -->
+  <section id="tab-ask">
+    <div class="card">
+      <h3>基于教材提问</h3>
+      <textarea id="askInput" placeholder="例如：根据表1.1-1，机场项目的最低资本金比例是多少？"></textarea>
+      <div class="row" style="margin-top:10px">
+        <div><label>证据条数</label><input type="number" id="askTopK" value="6" min="1" max="20"></div>
+        <div><label>模式</label>
+          <select id="askLlm">
+            <option value="true">调用大模型生成回答</option>
+            <option value="false">仅返回证据（零费用）</option>
+          </select>
+        </div>
+        <div><label>输出方式</label>
+          <select id="askStream">
+            <option value="true">流式（逐字显示，推荐）</option>
+            <option value="false">一次性返回</option>
+          </select>
+        </div>
+      </div>
+      <div style="margin-top:12px">
+        <button class="primary" id="askBtn">提问</button>
+      </div>
+      <div class="status-line"><span class="spinner" id="askSpin"></span><span id="askStatus" class="muted"></span></div>
+      <div id="askResult"></div>
+    </div>
+  </section>
+
+  <!-- 检索 -->
+  <section id="tab-retrieve">
+    <div class="card">
+      <h3>教材检索（验证检索准确性）</h3>
+      <input type="text" id="retQuery" placeholder="例如：网络计划关键线路时差">
+      <div class="row" style="margin-top:10px">
+        <div><label>返回条数</label><input type="number" id="retTopK" value="5" min="1" max="30"></div>
+        <div><label>限定章节（可选，子串匹配）</label><input type="text" id="retChapter" placeholder="如 第4章"></div>
+      </div>
+      <div style="margin-top:12px"><button class="primary" id="retBtn">检索</button></div>
+      <div class="status-line"><span class="spinner" id="retSpin"></span><span id="retStatus" class="muted"></span></div>
+      <div id="retResult"></div>
+    </div>
+  </section>
+
+  <!-- 预测 -->
+  <section id="tab-predict">
+    <div class="card">
+      <h3>次年考点预测（教材范围内推理）</h3>
+      <p class="muted">先统计真题的「年份 × 章节」分布，再检索教材原文作为证据，要求模型只依据证据作答。</p>
+      <div class="row">
+        <div><label>目标年份（留空=最新真题年+1）</label><input type="number" id="predYear" placeholder="如 2026"></div>
+        <div><label>模式</label>
+          <select id="predLlm">
+            <option value="true">大模型 + 统计</option>
+            <option value="false">仅统计基线（零费用）</option>
+          </select>
+        </div>
+      </div>
+      <div style="margin-top:12px"><button class="primary" id="predBtn">开始预测</button></div>
+      <div class="status-line"><span class="spinner" id="predSpin"></span><span id="predStatus" class="muted"></span></div>
+      <div id="predResult"></div>
+    </div>
+  </section>
+
+  <!-- 测评 -->
+  <section id="tab-evaluate">
+    <div class="card">
+      <h3>水平测评</h3>
+      <div class="row">
+        <div><label>题量</label><input type="number" id="evNum" value="10" min="1" max="50"></div>
+        <div><label>抽题策略</label>
+          <select id="evStrategy">
+            <option value="stratified">按年份分层（推荐）</option>
+            <option value="recent">最近两年</option>
+            <option value="random">随机</option>
+          </select>
+        </div>
+      </div>
+      <div style="margin-top:12px"><button class="primary" id="evGenBtn">生成测评题</button></div>
+      <div class="status-line"><span class="spinner" id="evSpin"></span><span id="evStatus" class="muted"></span></div>
+      <div id="evQuiz"></div>
+      <div id="evResult"></div>
+    </div>
+  </section>
+
+  <!-- 计划 -->
+  <section id="tab-plan">
+    <div class="card">
+      <h3>个性化学习计划</h3>
+      <p class="muted">时间分配 = 预测热度 × 掌握度缺口。若已做过测评或预测，会自动采用其结果。</p>
+      <div class="row">
+        <div><label>每日可用小时</label><input type="number" id="planHours" value="2" step="0.5" min="0.5" max="16"></div>
+        <div><label>距考试天数</label><input type="number" id="planDays" value="60" min="1" max="1000"></div>
+        <div><label>模式</label>
+          <select id="planLlm">
+            <option value="true">大模型 + 时间分配</option>
+            <option value="false">仅时间分配表（零费用）</option>
+          </select>
+        </div>
+      </div>
+      <div style="margin-top:12px"><button class="primary" id="planBtn">生成计划</button></div>
+      <div class="status-line"><span class="spinner" id="planSpin"></span><span id="planStatus" class="muted"></span></div>
+      <div id="planResult"></div>
+    </div>
+  </section>
+
+  <!-- 学习进度 -->
+  <section id="tab-progress">
+    <div class="card">
+      <h3>学习进度追踪</h3>
+      <div id="progSummary" class="muted">请先在上方创建或选择学习者</div>
+      <div style="margin-top:10px">
+        <button class="ghost" id="progFromEvalBtn">用最近测评更新掌握度</button>
+        <button class="ghost" id="progRebuildBtn">按教材重建课程清单</button>
+        <button class="ghost" id="progRefreshBtn">刷新</button>
+      </div>
+      <div class="row" style="margin-top:10px">
+        <div><label>每日可用小时</label><input type="number" id="progHours" step="0.5" min="0.5" max="16"></div>
+        <div><label>考试日期</label><input type="text" id="progExamDate" placeholder="YYYY-MM-DD"></div>
+        <div style="display:flex;align-items:flex-end"><button class="ghost" id="progSaveBtn">保存</button></div>
+      </div>
+      <div class="status-line"><span class="spinner" id="progSpin"></span><span id="progStatus" class="muted"></span></div>
+      <div id="progLessons"></div>
+    </div>
+    <div class="card">
+      <h3>最近学习记录</h3>
+      <div id="progEvents" class="muted">—</div>
+    </div>
+  </section>
+
+  <!-- 入库 -->
+  <section id="tab-ingest">
+    <div class="card">
+      <h3>投喂文档（多格式 / 扫描件可 OCR）</h3>
+      <p class="muted">
+        支持 docx / pdf / txt / md / 图片。扫描版 PDF 会自动 OCR
+        并把表格还原为 Markdown。上传后可立即重建数据库。
+      </p>
+      <label>资料类型</label>
+      <select id="ingKind">
+        <option value="textbook">教材（放 raw/textbook）</option>
+        <option value="exams">历年真题（放 raw/exams）</option>
+      </select>
+      <label>选择文件（可多选）</label>
+      <input type="file" id="ingFiles" multiple>
+      <label style="display:flex;align-items:center;gap:8px;margin-top:12px">
+        <input type="checkbox" id="ingRebuild" checked style="width:auto">
+        <span>上传后立即重建数据库（扫描件较慢）</span>
+      </label>
+      <div style="margin-top:12px">
+        <button class="ghost" id="ingProbeBtn">仅预检（不入库）</button>
+        <button class="primary" id="ingBtn">上传并入库</button>
+      </div>
+      <div class="status-line"><span class="spinner" id="ingSpin"></span><span id="ingStatus" class="muted"></span></div>
+      <div id="ingResult"></div>
+    </div>
+  </section>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const state = { certs: [], status: [], quiz: [], users: [], user: null };
+
+/* ======================================================================
+   API 地址解析 —— 这是修掉 "Failed to parse URL from /api/..." 的关键
+   ----------------------------------------------------------------------
+   直接双击打开 index.html 时页面协议是 file://，
+   此时浏览器对相对地址 /api/status 会直接抛
+   "Failed to execute 'fetch': Failed to parse URL from /api/status"，
+   因为 file:// 下没有可解析的相对基准。
+
+   因此这里显式解析一个 base：
+     1) localStorage 里保存的地址（用户在页面上手填过）；
+     2) 若页面本身是 http/https，就用它的 origin（同源，最自然）；
+     3) 兜底 http://127.0.0.1:8000（后端默认端口）。
+   ====================================================================== */
+const API_BASE_KEY = 'examAgentApiBase';
+const DEFAULT_API_BASE = 'http://127.0.0.1:8000';
+
+function resolveApiBase() {
+  try {
+    const saved = localStorage.getItem(API_BASE_KEY);
+    if (saved) return saved.replace(/\/+$/, '');
+  } catch (e) { /* 隐私模式下 localStorage 可能不可用 */ }
+  if (location.protocol === 'http:' || location.protocol === 'https:') {
+    return location.origin;
+  }
+  return DEFAULT_API_BASE;
+}
+let API_BASE = resolveApiBase();
+
+function setApiBase(v) {
+  API_BASE = (v || '').replace(/\/+$/, '');
+  try {
+    if (v) localStorage.setItem(API_BASE_KEY, API_BASE);
+    else localStorage.removeItem(API_BASE_KEY);
+  } catch (e) { /* 忽略 */ }
+}
+
+function showApiBanner(on, detail) {
+  const b = $('apibanner');
+  b.style.display = on ? 'block' : 'none';
+  $('protoLabel').textContent = location.protocol + '//';
+  $('apiBaseInput').value = API_BASE;
+  if (on && detail) {
+    let d = document.getElementById('apiErrDetail');
+    if (!d) {
+      d = document.createElement('div');
+      d.id = 'apiErrDetail';
+      d.className = 'muted';
+      d.style.marginTop = '6px';
+      b.appendChild(d);
+    }
+    d.textContent = '最近一次错误：' + detail;
+  }
+}
+
+/* ---------------- 工具 ---------------- */
+function setStatus(spinId, statusId, text, on) {
+  $(spinId).classList.toggle('on', !!on);
+  $(statusId).textContent = text || '';
+}
+function showErr(boxId, msg) {
+  $(boxId).innerHTML = `<div class="err">${escapeHtml(msg)}</div>`;
+}
+function escapeHtml(s) {
+  return String(s == null ? '' : s).replace(/[&<>"']/g,
+    c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+function chips(types, hasTable, hasImage) {
+  let html = '';
+  (types || []).forEach(t => {
+    const cls = t === 'table' ? 'table' : (t === 'image' ? 'image' : '');
+    const label = t === 'table' ? '表格' : (t === 'image' ? '图片' : '正文');
+    html += `<span class="chip ${cls}">${label}</span>`;
+  });
+  if (!html) html = `<span class="chip">正文</span>`;
+  return html;
+}
+
+async function api(path, { method = 'POST', body = null, form = null, raw = false } = {}) {
+  const url = API_BASE + path;
+  const opt = { method, headers: {} };
+  if (form) { opt.body = form; }
+  else if (body !== null) {
+    opt.headers['Content-Type'] = 'application/json';
+    opt.body = JSON.stringify(body);
+  }
+  let res;
+  try {
+    res = await fetch(url, opt);
+  } catch (e) {
+    // 网络层失败（服务未启动 / 跨源被拦 / file:// 下地址不可解析）
+    showApiBanner(true, e.message);
+    throw new Error(`请求 ${url} 失败：${e.message}\n` +
+      `请确认已启动服务：python -m src.api.app --port 8000`);
+  }
+  showApiBanner(false);
+  if (raw) return res;
+  let data = null;
+  const text = await res.text();
+  try { data = text ? JSON.parse(text) : null; } catch (e) { data = { detail: text }; }
+  if (!res.ok) {
+    const detail = (data && data.detail) ? data.detail : `HTTP ${res.status}`;
+    throw new Error(typeof detail === 'string' ? detail : JSON.stringify(detail));
+  }
+  return data;
+}
+
+function sel() {
+  return {
+    certificate: $('certSelect').value,
+    subject: $('subjectSelect').value,
+    vector: $('vectorSelect').value === 'true',
+  };
+}
+function currentUserId() { return $('userSelect').value || null; }
+
+/* ---------------- 证书/科目 ---------------- */
+async function loadCerts() {
+  state.certs = await api('/api/certificates', { method: 'GET' });
+  state.status = await api('/api/status', { method: 'GET' });
+  // 只有已建库的「证书/科目」才有数据，标出来避免用户选了空科目干瞪眼
+  const withData = new Set(state.status.map(r => r.certificate_id + '/' + r.subject_id));
+  state.certs.forEach(c => c.subjects.forEach(s => {
+    s.ready = withData.has(c.id + '/' + s.id);
+  }));
+  $('certSelect').innerHTML = state.certs
+    .map(c => {
+      const n = c.subjects.filter(s => s.ready).length;
+      return `<option value="${c.id}">${c.name}（${c.short_name}）` +
+             `${n ? ' · ' + n + ' 个科目有数据' : ' · 暂无数据'}</option>`;
+    }).join('');
+  // 优先选中第一个"有数据"的证书
+  const firstReady = state.certs.find(c => c.subjects.some(s => s.ready));
+  $('certSelect').value = (firstReady || state.certs[0])?.id || '';
+  renderSubjects();
+}
+
+function renderSubjects() {
+  const cert = state.certs.find(c => c.id === $('certSelect').value);
+  const subs = cert?.subjects || [];
+  // 有数据的排前面；无数据的标注"（需要上传资料）"
+  const sorted = [...subs].sort((a, b) => (b.ready ? 1 : 0) - (a.ready ? 1 : 0));
+  $('subjectSelect').innerHTML = sorted
+    .map(s => `<option value="${s.id}">${s.name}${s.ready ? '' : '（需要上传资料）'}</option>`)
+    .join('');
+}
+
+async function loadStatus() {
+  try {
+    const rows = await api('/api/status', { method: 'GET' });
+    state.status = rows;
+    if (!rows.length) {
+      $('statusBox').innerHTML =
+        '数据库为空。请到「文档入库」上传资料，或先运行 ' +
+        '<code>python -m src.cli migrate</code> 与 <code>build</code>。';
+      return;
+    }
+    $('statusBox').innerHTML = `
+      <table><thead><tr>
+        <th>证书</th><th>科目</th><th>教材块</th><th>真题</th><th>年份</th>
+        <th>选项覆盖</th><th>答案覆盖</th>
+      </tr></thead><tbody>
+      ${rows.map(r => `<tr>
+        <td>${escapeHtml(r.certificate)}</td><td>${escapeHtml(r.subject)}</td>
+        <td>${r.chunks}</td><td>${r.questions}</td>
+        <td>${(r.years || []).length ? r.years[0] + '–' + r.years[r.years.length-1] : '-'}</td>
+        <td>${(r.option_coverage*100).toFixed(1)}%</td>
+        <td>${(r.answer_coverage*100).toFixed(1)}%</td>
+      </tr>`).join('')}
+      </tbody></table>`;
+  } catch (e) { showErr('statusBox', e.message); }
+}
+
+/* ---------------- Tabs ---------------- */
+$('tabs').addEventListener('click', (ev) => {
+  const btn = ev.target.closest('button[data-tab]');
+  if (!btn) return;
+  document.querySelectorAll('#tabs button').forEach(b => b.classList.toggle('active', b === btn));
+  document.querySelectorAll('section').forEach(s => s.classList.remove('active'));
+  $('tab-' + btn.dataset.tab).classList.add('active');
+});
+
+/* ---------------- 问答 ---------------- */
+$('askBtn').onclick = async () => {
+  const q = $('askInput').value.trim();
+  if (!q) { showErr('askResult', '请输入问题'); return; }
+  if ($('askStream').value === 'true') {
+    await askStreaming(q);
+  } else {
+    await askOnce(q);
+  }
+};
+
+async function askOnce(q) {
+  setStatus('askSpin', 'askStatus', '检索并生成中…', true);
+  $('askResult').innerHTML = '';
+  try {
+    const r = await api('/api/ask', { body: {
+      ...sel(), question: q, top_k: +$('askTopK').value, use_llm: $('askLlm').value === 'true'
+    }});
+    renderAsk(q, r.answer, r);
+    setStatus('askSpin', 'askStatus', '完成', false);
+  } catch (e) {
+    setStatus('askSpin', 'askStatus', '', false);
+    showErr('askResult', e.message);
+  }
+}
+
+/* 流式问答：用 fetch + ReadableStream 手动解析 SSE。
+   不用 EventSource 的原因：EventSource 只支持 GET，无法带 JSON body。 */
+async function askStreaming(question) {
+  setStatus('askSpin', 'askStatus', '检索中…', true);
+  $('askResult').innerHTML = `
+    <div class="card" style="margin-top:12px">
+      <h3>回答 <span class="muted" style="font-weight:400" id="streamBy">流式生成中…</span></h3>
+      <div id="streamMeta" class="muted" style="margin:8px 0"></div>
+      <pre id="streamText" style="min-height:60px"></pre>
+      <div id="streamCite"></div>
+    </div>`;
+  const pre = $('streamText');
+  let answer = '';
+
+  let res;
+  try {
+    res = await fetch(API_BASE + '/api/ask/stream', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...sel(), question, top_k: +$('askTopK').value,
+                             use_llm: $('askLlm').value === 'true' }),
+    });
+  } catch (e) {
+    showApiBanner(true, e.message);
+    setStatus('askSpin', 'askStatus', '', false);
+    showErr('askResult', `请求失败：${e.message}`);
+    return;
+  }
+  if (!res.ok) {
+    const t = await res.text();
+    let d = t;
+    try { d = JSON.parse(t).detail; } catch (e) { /* 原样显示 */ }
+    setStatus('askSpin', 'askStatus', '', false);
+    showErr('askResult', d);
+    return;
+  }
+  showApiBanner(false);
+  setStatus('askSpin', 'askStatus', '生成中…', true);
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder('utf-8');
+  let buf = '';
+  let meta = null;
+
+  const handleEvent = (evt, data) => {
+    if (evt === 'meta') {
+      meta = data;
+      $('streamBy').textContent = data.generated_by || '';
+      const note = data.visual_note
+        ? `<div class="muted" style="margin-top:6px">📌 ${escapeHtml(data.visual_note)}</div>` : '';
+      const cites = (data.citations || []).map(c =>
+        `<tr><td>[${c.index}]</td><td>${escapeHtml(c.type)}</td>
+         <td>${escapeHtml(c.breadcrumb || c.chapter || '')}</td>
+         <td>${c.score.toFixed(4)}</td></tr>`).join('');
+      $('streamMeta').innerHTML =
+        (data.grounded ? '' : '<b>未找到依据</b>') +
+        (cites ? `<table><thead><tr><th>#</th><th>类型</th><th>章节</th><th>相关度</th></tr></thead>
+                 <tbody>${cites}</tbody></table>` : '') + note;
+    } else if (evt === 'delta') {
+      answer += (data.text || '');
+      pre.textContent = answer;
+      pre.scrollTop = pre.scrollHeight;
+    } else if (evt === 'done') {
+      $('streamBy').textContent = (data.generated_by || '') + ' · 完成';
+      if (data.usage) {
+        $('streamCite').innerHTML =
+          `<div class="muted">大模型用量：${escapeHtml(JSON.stringify(data.usage))}</div>`;
+      }
+    } else if (evt === 'error') {
+      $('streamCite').innerHTML = `<div class="err">${escapeHtml(data.detail)}</div>`;
+    }
+  };
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buf += decoder.decode(value, { stream: true });
+    // SSE 以空行分隔事件
+    let idx;
+    while ((idx = buf.indexOf('\n\n')) >= 0) {
+      const chunk = buf.slice(0, idx);
+      buf = buf.slice(idx + 2);
+      let evt = 'message', dataLine = '';
+      chunk.split('\n').forEach(line => {
+        if (line.startsWith('event:')) evt = line.slice(6).trim();
+        else if (line.startsWith('data:')) dataLine += line.slice(5).trim();
+      });
+      if (!dataLine) continue;
+      try { handleEvent(evt, JSON.parse(dataLine)); } catch (e) { /* 跳过坏帧 */ }
+    }
+  }
+  setStatus('askSpin', 'askStatus', '完成', false);
+  if (!answer) showErr('askResult', '未收到任何内容，请检查服务日志');
+}
+
+function renderAsk(question, answer, r) {
+  const note = r.visual_note
+    ? `<div class="muted" style="margin-top:8px">📌 ${escapeHtml(r.visual_note)}</div>` : '';
+  const cites = (r.citations || []).map(c =>
+    `<tr><td>[${c.index}]</td><td>${escapeHtml(c.type)}</td>
+     <td>${escapeHtml(c.breadcrumb || c.chapter || '')}</td>
+     <td>${c.score.toFixed(4)}</td></tr>`).join('');
+  $('askResult').innerHTML = `
+    <div class="card" style="margin-top:12px">
+      <h3>回答 <span class="muted" style="font-weight:400">
+        （${escapeHtml(r.generated_by)}${r.grounded ? '' : ' · 无直接依据'}）</span></h3>
+      <pre>${escapeHtml(answer)}</pre>
+      ${note}
+      ${cites ? `<details open><summary>引用出处（${r.citations.length} 条）</summary>
+        <table><thead><tr><th>#</th><th>类型</th><th>章节</th><th>相关度</th></tr></thead>
+        <tbody>${cites}</tbody></table></details>` : ''}
+    </div>`;
+}
+
+/* ---------------- 检索 ---------------- */
+$('retBtn').onclick = async () => {
+  const q = $('retQuery').value.trim();
+  if (!q) { showErr('retResult', '请输入查询内容'); return; }
+  setStatus('retSpin', 'retStatus', '检索中…', true);
+  $('retResult').innerHTML = '';
+  try {
+    const r = await api('/api/retrieve', { body: {
+      ...sel(), query: q, top_k: +$('retTopK').value,
+      chapter: $('retChapter').value.trim() || null
+    }});
+    const items = r.results.map(h => `
+      <div class="q">
+        <div>${chips(h.block_types, h.has_table, h.has_image)}
+          <span class="muted">rrf=${h.score.toFixed(4)} · 来源 ${escapeHtml(h.source)}</span></div>
+        <div class="muted" style="margin:6px 0">${escapeHtml(h.breadcrumb || h.chapter || '')}</div>
+        <pre>${escapeHtml(h.content.slice(0, 1200))}</pre>
+      </div>`).join('');
+    $('retResult').innerHTML = `<div class="card" style="margin-top:12px">
+      <h3>命中 ${r.results.length} 条（库内共 ${r.total_chunks} 块）</h3>${items || '<p class="muted">无匹配结果</p>'}</div>`;
+    setStatus('retSpin', 'retStatus', '完成', false);
+  } catch (e) {
+    setStatus('retSpin', 'retStatus', '', false);
+    showErr('retResult', e.message);
+  }
+};
+
+/* ---------------- 预测 ---------------- */
+$('predBtn').onclick = async () => {
+  setStatus('predSpin', 'predStatus', '统计真题并检索教材证据…（较慢）', true);
+  $('predResult').innerHTML = '';
+  const year = $('predYear').value ? +$('predYear').value : null;
+  try {
+    const r = await api('/api/predict', { body: {
+      ...sel(), target_year: year, use_llm: $('predLlm').value === 'true'
+    }});
+    const warn = (r.data_warnings || []).map(w => `<div class="err">⚠️ ${escapeHtml(w)}</div>`).join('');
+    const rows = r.predictions.map((p, i) => `
+      <tr>
+        <td>${i + 1}</td>
+        <td><b>${escapeHtml(p.topic || p.chapter || '')}</b>
+            ${p.evidence_quote ? `<details><summary>教材依据</summary>
+              <pre>${escapeHtml(p.evidence_quote)}</pre></details>` : ''}
+            ${p.reason ? `<div class="muted" style="margin-top:4px">${escapeHtml(p.reason)}</div>` : ''}</td>
+        <td>${escapeHtml(p.chapter || '')}</td>
+        <td>${escapeHtml(p.probability || '')}</td>
+      </tr>`).join('');
+    $('predResult').innerHTML = `<div class="card" style="margin-top:12px">
+      <h3>${r.target_year} 年预测
+        <span class="muted" style="font-weight:400">（${escapeHtml(r.generated_by)}，基于 ${r.based_on_years.join('、')} 年真题）</span></h3>
+      ${warn}
+      <table><thead><tr><th>#</th><th>考点与依据</th><th>所属章节</th><th>概率</th></tr></thead>
+      <tbody>${rows}</tbody></table>
+      ${r.study_tips ? `<h3 style="margin-top:16px">备考建议</h3><pre>${escapeHtml(r.study_tips)}</pre>` : ''}
+    </div>`;
+    setStatus('predSpin', 'predStatus', '完成', false);
+  } catch (e) {
+    setStatus('predSpin', 'predStatus', '', false);
+    showErr('predResult', e.message);
+  }
+};
+
+/* ---------------- 测评 ---------------- */
+$('evGenBtn').onclick = async () => {
+  setStatus('evSpin', 'evStatus', '抽题中…', true);
+  $('evQuiz').innerHTML = ''; $('evResult').innerHTML = '';
+  try {
+    const r = await api('/api/evaluate/generate', { body: {
+      ...sel(), num_questions: +$('evNum').value, strategy: $('evStrategy').value
+    }});
+    state.quiz = r.questions;
+    $('evQuiz').innerHTML = `<div class="card" style="margin-top:12px">
+      <h3>测评题（共 ${r.total} 题）</h3>
+      ${r.questions.map((q, i) => `
+        <div class="q" data-uid="${escapeHtml(q.uid)}">
+          <div><b>${i + 1}.</b> <span class="muted">${q.year || ''}年 ${escapeHtml(q.type || '')}</span></div>
+          <div style="margin:6px 0">${escapeHtml(q.content)}</div>
+          ${(q.options || []).map(o => `
+            <div class="opt"><label>
+              <input type="checkbox" value="${escapeHtml(o.label)}"
+                onchange="pickOne(this)"> ${escapeHtml(o.label)}. ${escapeHtml(o.text)}
+            </label></div>`).join('')}
+        </div>`).join('')}
+      <button class="primary" id="evSubmitBtn">提交并评分</button>
+    </div>`;
+    document.getElementById('evSubmitBtn').onclick = submitQuiz;
+    setStatus('evSpin', 'evStatus', '请作答后提交', false);
+  } catch (e) {
+    setStatus('evSpin', 'evStatus', '', false);
+    showErr('evResult', e.message);
+  }
+};
+
+/* 单选题只允许选一个；多选题可多选。
+   这里通过题目内 checkbox 的行为区分：先看题目类型。 */
+function pickOne(cb) {
+  const q = cb.closest('.q');
+  const uid = q.dataset.uid;
+  const meta = state.quiz.find(x => x.uid === uid);
+  if (meta && meta.type === '单选题' && cb.checked) {
+    q.querySelectorAll('input[type=checkbox]').forEach(x => { if (x !== cb) x.checked = false; });
+  }
+}
+
+async function submitQuiz() {
+  const answers = [];
+  document.querySelectorAll('#evQuiz .q').forEach(q => {
+    const picked = [...q.querySelectorAll('input[type=checkbox]:checked')]
+      .map(x => x.value).sort().join('');
+    answers.push({ question_uid: q.dataset.uid, user_answer: picked });
+  });
+  setStatus('evSpin', 'evStatus', '评分中…', true);
+  try {
+    const r = await api('/api/evaluate/submit', { body: { ...sel(), answers } });
+    const weak = (r.weak_points || []).map(w =>
+      `<li>${escapeHtml(w.chapter)}：错 ${w.wrong} 题</li>`).join('');
+    const rows = (r.details || []).map(d => `
+      <tr><td>${d.is_correct ? '✅' : '❌'}</td>
+      <td>${d.year || ''}年#${d.index ?? ''}</td>
+      <td>${escapeHtml(d.user_answer)}</td>
+      <td>${escapeHtml(d.correct_answer)}</td>
+      <td>${escapeHtml(d.chapter || '')}</td></tr>`).join('');
+    $('evResult').innerHTML = `<div class="card" style="margin-top:12px">
+      <h3>得分 ${r.score} 分（${escapeHtml(r.level)}）</h3>
+      <div class="muted">正确 ${r.correct} / ${r.total_questions}</div>
+      ${weak ? `<h3 style="margin-top:12px">薄弱章节</h3><ul>${weak}</ul>` : ''}
+      <details><summary>逐题明细</summary>
+        <table><thead><tr><th></th><th>题目</th><th>你的答案</th><th>正确答案</th><th>章节</th></tr></thead>
+        <tbody>${rows}</tbody></table></details>
+      <p class="muted" style="margin-top:10px">结果已保存。到「学习计划」标签可直接采用本次测评。</p>
+    </div>`;
+    setStatus('evSpin', 'evStatus', '完成', false);
+  } catch (e) {
+    setStatus('evSpin', 'evStatus', '', false);
+    showErr('evResult', e.message);
+  }
+}
+
+/* ---------------- 计划 ---------------- */
+$('planBtn').onclick = async () => {
+  setStatus('planSpin', 'planStatus', '计算时间分配并生成计划…', true);
+  $('planResult').innerHTML = '';
+  try {
+    const r = await api('/api/plan', { body: {
+      ...sel(), daily_hours: +$('planHours').value, days_to_exam: +$('planDays').value,
+      use_llm: $('planLlm').value === 'true'
+    }});
+    const alloc = (r.allocation || []).map(a => `
+      <tr><td>${escapeHtml(a.chapter)}</td><td>${a.hours} h</td><td>${escapeHtml(a.priority)}</td>
+      <td>${a.mastery == null ? '未测评' : (a.mastery * 100).toFixed(0) + '%'}</td>
+      <td class="muted">${escapeHtml((a.reasons || []).join('；'))}</td></tr>`).join('');
+    const phases = (r.plan.phases || []).map(p => `
+      <div class="q">
+        <b>${escapeHtml(p.phase)}</b>
+        <span class="muted">（${p.days} 天 / ${p.hours} h）</span>
+        <div class="muted" style="margin:4px 0">${escapeHtml(p.goal || '')}</div>
+        ${(p.tasks || []).map(t => `<div class="muted">· [${escapeHtml(t.priority || '')}]
+          ${escapeHtml(t.chapter)} — ${t.minutes_per_day ?? '?'} 分钟/天
+          ${t.action ? escapeHtml(t.action) : ''}</div>`).join('')}
+      </div>`).join('');
+    $('planResult').innerHTML = `<div class="card" style="margin-top:12px">
+      <h3>学习计划
+        <span class="muted" style="font-weight:400">（${escapeHtml(r.generated_by)}）</span></h3>
+      <div class="muted">水平 ${escapeHtml(r.user_level)} · 总时长 ${r.total_hours} h</div>
+      <h3 style="margin-top:14px">时间分配</h3>
+      <table><thead><tr><th>章节</th><th>时长</th><th>优先级</th><th>掌握度</th><th>依据</th></tr></thead>
+      <tbody>${alloc}</tbody></table>
+      <h3 style="margin-top:14px">阶段安排</h3>${phases}
+      ${r.plan.notes ? `<pre>${escapeHtml(r.plan.notes)}</pre>` : ''}
+    </div>`;
+    setStatus('planSpin', 'planStatus', '完成', false);
+  } catch (e) {
+    setStatus('planSpin', 'planStatus', '', false);
+    showErr('planResult', e.message);
+  }
+};
+
+/* ---------------- 用户 ---------------- */
+async function loadUsers(selectId) {
+  state.users = await api('/api/users', { method: 'GET' });
+  const sel = $('userSelect');
+  sel.innerHTML = '<option value="">（未选择学习者）</option>' +
+    state.users.map(u =>
+      `<option value="${u.id}">${escapeHtml(u.name)} · ${escapeHtml(u.certificate)}` +
+      `/${escapeHtml(u.subject)} · ${(u.completion*100).toFixed(0)}%</option>`).join('');
+  if (selectId) sel.value = selectId;
+  state.user = state.users.find(u => u.id === sel.value) || null;
+  renderUserHint();
+}
+
+function renderUserHint() {
+  const u = state.users.find(x => x.id === $('userSelect').value);
+  if (!u) {
+    $('userHint').textContent = '未选择学习者。创建后即可追踪学习进度，并让学习计划采用你的测评结果。';
+    return;
+  }
+  $('userHint').textContent =
+    `${u.name}：完成 ${u.done_lessons}/${u.total_lessons} 章（${(u.completion*100).toFixed(0)}%）` +
+    (u.exam_date ? `，考试日期 ${u.exam_date}` : '，未设置考试日期');
+}
+
+$('newUserBtn').onclick = async () => {
+  const name = $('newUserName').value.trim();
+  if (!name) { showErr('userHint', '请输入昵称'); return; }
+  try {
+    const u = await api('/api/users', { body: {
+      name, certificate: $('certSelect').value, subject: $('subjectSelect').value,
+      daily_hours: 2.0,
+    }});
+    $('newUserName').value = '';
+    await loadUsers(u.id);
+    if (u.warning) {
+      $('userHint').innerHTML = `<span class="err">${escapeHtml(u.warning)}</span>`;
+    } else {
+      await loadProgress();
+    }
+  } catch (e) { showErr('userHint', e.message); }
+};
+
+$('userSelect').onchange = async () => {
+  renderUserHint();
+  const u = state.users.find(x => x.id === $('userSelect').value);
+  if (u) {
+    // 切换学习者时，把他的目标证书/科目同步到顶部选择器
+    $('certSelect').value = u.certificate;
+    renderSubjects();
+    $('subjectSelect').value = u.subject;
+    await loadProgress();
+  }
+};
+
+/* ---------------- 学习进度 ---------------- */
+async function loadProgress() {
+  const uid = currentUserId();
+  if (!uid) {
+    $('progSummary').textContent = '请先创建或选择学习者';
+    $('progLessons').innerHTML = '';
+    $('progEvents').textContent = '—';
+    return;
+  }
+  setStatus('progSpin', 'progStatus', '加载中…', true);
+  try {
+    const p = await api(`/api/users/${uid}/progress`, { method: 'GET' });
+    const u = await api(`/api/users/${uid}`, { method: 'GET' });
+    $('progHours').value = u.daily_hours;
+    $('progExamDate').value = u.exam_date || '';
+    $('progSummary').innerHTML = `
+      <div class="row">
+        <div><b>完成度</b><br>${(p.completion*100).toFixed(1)}%
+          （${p.done_lessons}/${p.total_lessons} 章）</div>
+        <div><b>累计学习</b><br>${(p.total_minutes/60).toFixed(1)} 小时</div>
+        <div><b>连续学习</b><br>${p.streak} 天</div>
+        <div><b>距考试</b><br>${p.days_to_exam == null ? '未设置' : p.days_to_exam + ' 天'}</div>
+      </div>`;
+    $('progLessons').innerHTML = `
+      <table style="margin-top:12px"><thead><tr>
+        <th>#</th><th>章节</th><th>状态</th><th>掌握度</th><th>用时</th><th>操作</th>
+      </tr></thead><tbody>
+      ${p.lessons.map((l, i) => `<tr>
+        <td>${i + 1}</td>
+        <td>${escapeHtml(l.title)}
+          <span class="muted">（${l.chunk_count} 块）</span></td>
+        <td><span class="chip ${l.status === 'done' ? 'table' : ''}">
+          ${l.status === 'done' ? '已完成' : l.status === 'in_progress' ? '学习中' : '未开始'}</span></td>
+        <td>${l.mastery == null ? '-' : (l.mastery*100).toFixed(0) + '%'}</td>
+        <td>${l.minutes_spent ? l.minutes_spent + ' 分钟' : '-'}</td>
+        <td>
+          <button class="ghost" onclick="markLesson('${l.id}','in_progress')">开始</button>
+          <button class="ghost" onclick="markLesson('${l.id}','done')">完成</button>
+        </td>
+      </tr>`).join('')}
+      </tbody></table>`;
+    const ev = await api(`/api/users/${uid}/events?limit=30`, { method: 'GET' });
+    $('progEvents').innerHTML = ev.length
+      ? ev.slice().reverse().map(e =>
+          `<div>${escapeHtml(e.date)} · ${escapeHtml(e.lesson_id)} · ` +
+          `${e.status ? escapeHtml(e.status) : ''} ${e.minutes ? e.minutes + ' 分钟' : ''}</div>`).join('')
+      : '暂无记录';
+    setStatus('progSpin', 'progStatus', '完成', false);
+  } catch (e) {
+    setStatus('progSpin', 'progStatus', '', false);
+    showErr('progSummary', e.message);
+  }
+}
+
+async function markLesson(lessonId, status) {
+  const uid = currentUserId();
+  if (!uid) return;
+  try {
+    await api(`/api/users/${uid}/progress`, { body: {
+      lesson_id: lessonId, status: status, minutes: status === 'done' ? 30 : 10,
+    }});
+    await loadProgress();
+    await loadUsers(uid);
+  } catch (e) { showErr('progSummary', e.message); }
+}
+
+$('progRefreshBtn').onclick = loadProgress;
+
+$('progSaveBtn').onclick = async () => {
+  const uid = currentUserId();
+  if (!uid) { showErr('progSummary', '请先选择学习者'); return; }
+  try {
+    await api(`/api/users/${uid}`, { method: 'PATCH', body: {
+      daily_hours: +$('progHours').value,
+      exam_date: $('progExamDate').value.trim() || null,
+    }});
+    await loadProgress();
+  } catch (e) { showErr('progSummary', e.message); }
+};
+
+$('progFromEvalBtn').onclick = async () => {
+  const uid = currentUserId();
+  if (!uid) { showErr('progSummary', '请先选择学习者'); return; }
+  try {
+    const r = await api(`/api/users/${uid}/progress/from-evaluation`, {
+      body: { use_saved: true },
+    });
+    $('progSummary').insertAdjacentHTML('beforeend',
+      `<div class="muted" style="margin-top:8px">
+        已按测评更新 ${(r.updated_lessons || []).length} 个章节的掌握度</div>`);
+    await loadProgress();
+  } catch (e) { showErr('progSummary', e.message); }
+};
+
+$('progRebuildBtn').onclick = async () => {
+  const uid = currentUserId();
+  if (!uid) { showErr('progSummary', '请先选择学习者'); return; }
+  try {
+    const r = await api(`/api/users/${uid}/rebuild-lessons`, { body: {} });
+    await loadProgress();
+    $('progSummary').insertAdjacentHTML('beforeend',
+      `<div class="muted" style="margin-top:8px">课程清单已重建：${r.lessons} 章</div>`);
+  } catch (e) { showErr('progSummary', e.message); }
+};
+
+/* ---------------- 入库 ---------------- */
+function ingForm() {
+  const fd = new FormData();
+  fd.append('certificate', $('certSelect').value);
+  fd.append('subject', $('subjectSelect').value);
+  fd.append('kind', $('ingKind').value);
+  fd.append('rebuild', $('ingRebuild').checked ? 'true' : 'false');
+  [...$('ingFiles').files].forEach(f => fd.append('files', f));
+  return fd;
+}
+$('ingProbeBtn').onclick = async () => {
+  if (!$('ingFiles').files.length) { showErr('ingResult', '请先选择文件'); return; }
+  setStatus('ingSpin', 'ingStatus', '预检中…（扫描件判定需读取首页）', true);
+  $('ingResult').innerHTML = '';
+  try {
+    const rows = await api('/api/probe', { form: ingForm() });
+    $('ingResult').innerHTML = `<div class="card" style="margin-top:12px">
+      <h3>预检结果</h3>
+      <table><thead><tr><th>文件</th><th>类型</th><th>结构</th><th>备注</th></tr></thead>
+      <tbody>${rows.map(r => `<tr>
+        <td>${escapeHtml(r.file)}</td>
+        <td>${escapeHtml(r.kind || '-')}</td>
+        <td>${r.paragraphs != null ? `段落 ${r.paragraphs}／表格 ${r.tables}／图片 ${r.images}` :
+              r.pages != null ? `${r.pages} 页` : '-'}</td>
+        <td>${r.error ? `<span class="err">${escapeHtml(r.error)}</span>` :
+              r.is_scanned ? `⚠️ 扫描件，OCR ${r.ocr_available ? '可用' : '不可用'}` :
+              (r.chars ? r.chars + ' 字符' : '')}</td>
+      </tr>`).join('')}</tbody></table></div>`;
+    setStatus('ingSpin', 'ingStatus', '完成', false);
+  } catch (e) {
+    setStatus('ingSpin', 'ingStatus', '', false);
+    showErr('ingResult', e.message);
+  }
+};
+$('ingBtn').onclick = async () => {
+  if (!$('ingFiles').files.length) { showErr('ingResult', '请先选择文件'); return; }
+  const scanning = $('ingRebuild').checked;
+  setStatus('ingSpin', 'ingStatus', scanning ? '上传并重建中…（扫描件会 OCR，请耐心等待）' : '上传中…', true);
+  $('ingResult').innerHTML = '';
+  try {
+    const r = await api('/api/ingest', { form: ingForm() });
+    $('ingResult').innerHTML = `<div class="card" style="margin-top:12px">
+      <h3>入库完成</h3>
+      <pre>${escapeHtml(r.message)}</pre>
+      <div class="muted">已保存：${(r.saved || []).map(escapeHtml).join('、')}</div>
+    </div>`;
+    setStatus('ingSpin', 'ingStatus', '完成', false);
+    await loadStatus();
+  } catch (e) {
+    setStatus('ingSpin', 'ingStatus', '', false);
+    showErr('ingResult', e.message);
+  }
+};
+
+/* ---------------- API 地址设置 ---------------- */
+$('apiBaseSave').onclick = async () => {
+  const v = $('apiBaseInput').value.trim();
+  if (!/^https?:\/\//.test(v)) {
+    alert('请填写完整地址，例如 http://127.0.0.1:8000');
+    return;
+  }
+  setApiBase(v);
+  await boot();
+};
+$('apiBaseClear').onclick = async () => {
+  setApiBase('');
+  $('apiBaseInput').value = API_BASE;
+  await boot();
+};
+
+/* ---------------- 启动 ---------------- */
+$('certSelect').addEventListener('change', renderSubjects);
+$('subjectSelect').addEventListener('change', () => {
+  // 切换科目后同步到当前学习者，便于进度/计划保持一致
+  const uid = currentUserId();
+  if (uid) {
+    api(`/api/users/${uid}/switch-subject`, { body: {
+      certificate: $('certSelect').value, subject: $('subjectSelect').value,
+    }}).then(() => loadUsers(uid)).catch(() => {});
+  }
+});
+
+async function boot() {
+  try {
+    await loadCerts();
+    showApiBanner(false);
+  } catch (e) {
+    $('statusBox').innerHTML = '';
+    $('certSelect').innerHTML = '';
+    $('subjectSelect').innerHTML = '';
+    showErr('statusBox', e.message);
+    return;
+  }
+  await loadStatus();
+  try { await loadUsers(); } catch (e) { /* 用户接口不可用不影响其它功能 */ }
+  if (state.users.length && !$('userSelect').value) {
+    // 已有学习者时默认选第一个，省去用户手动点
+    $('userSelect').value = state.users[0].id;
+    await $('userSelect').onchange();
+  }
+}
+
+// 页面以 file:// 打开时立刻给出指引，不必等用户点到某个功能才报错
+if (location.protocol === 'file:') {
+  showApiBanner(true, 'file:// 下无法解析相对地址 /api/*');
+}
+boot();
+</script>
+</body>
+</html>
