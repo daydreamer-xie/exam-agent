@@ -25,6 +25,7 @@ data/
 _api_test_data/
 _user_test_data/
 _ocr_fixture/
+_sec_test_data/
 
 # ============================================================
 # Python 虚拟环境与缓存

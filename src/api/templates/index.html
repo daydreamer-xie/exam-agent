@@ -102,6 +102,13 @@
     <button class="ghost" id="apiBaseSave">保存并重连</button>
     <button class="ghost" id="apiBaseClear">清除</button>
     <div class="muted" style="margin-top:6px">
+      若服务端启用了访问令牌（<code>API_AUTH_TOKEN</code>），请一并填写：
+    </div>
+    <input type="password" id="apiTokenInput" placeholder="访问令牌（可留空）"
+           autocomplete="off"
+           style="max-width:280px;display:inline-block;margin-top:4px">
+    <button class="ghost" id="apiTokenSave">保存令牌并重连</button>
+    <div class="muted" style="margin-top:6px">
       正确启动方式：<code>python -m src.api.app --port 8000</code>
       然后访问 <code>http://127.0.0.1:8000/</code>
     </div>
@@ -367,11 +374,34 @@ function setApiBase(v) {
   } catch (e) { /* 忽略 */ }
 }
 
+/* 访问令牌：服务端启用 API_AUTH_TOKEN 后，/api/* 需携带 Bearer 令牌。
+   令牌只保存在本机浏览器 localStorage，不会写进代码或提交到仓库。 */
+const API_TOKEN_KEY = 'examAgentApiToken';
+function resolveApiToken() {
+  try { return localStorage.getItem(API_TOKEN_KEY) || ''; }
+  catch (e) { return ''; }
+}
+let API_TOKEN = resolveApiToken();
+function setApiToken(v) {
+  API_TOKEN = (v || '').trim();
+  try {
+    if (API_TOKEN) localStorage.setItem(API_TOKEN_KEY, API_TOKEN);
+    else localStorage.removeItem(API_TOKEN_KEY);
+  } catch (e) { /* 忽略 */ }
+}
+function authHeaders(extra) {
+  const h = Object.assign({}, extra || {});
+  if (API_TOKEN) h['Authorization'] = 'Bearer ' + API_TOKEN;
+  return h;
+}
+
 function showApiBanner(on, detail) {
   const b = $('apibanner');
   b.style.display = on ? 'block' : 'none';
   $('protoLabel').textContent = location.protocol + '//';
   $('apiBaseInput').value = API_BASE;
+  const tok = $('apiTokenInput');
+  if (tok) tok.value = API_TOKEN;
   if (on && detail) {
     let d = document.getElementById('apiErrDetail');
     if (!d) {
@@ -410,7 +440,7 @@ function chips(types, hasTable, hasImage) {
 
 async function api(path, { method = 'POST', body = null, form = null, raw = false } = {}) {
   const url = API_BASE + path;
-  const opt = { method, headers: {} };
+  const opt = { method, headers: authHeaders() };
   if (form) { opt.body = form; }
   else if (body !== null) {
     opt.headers['Content-Type'] = 'application/json';
@@ -424,6 +454,11 @@ async function api(path, { method = 'POST', body = null, form = null, raw = fals
     showApiBanner(true, e.message);
     throw new Error(`请求 ${url} 失败：${e.message}\n` +
       `请确认已启动服务：python -m src.api.app --port 8000`);
+  }
+  if (res.status === 401) {
+    // 服务端启用了访问令牌，提示用户填写
+    showApiBanner(true, '未授权：请在下方填写访问令牌（API_AUTH_TOKEN）');
+    throw new Error('未授权：缺少或无效的访问令牌，请在页面上方填写后重试。');
   }
   showApiBanner(false);
   if (raw) return res;
@@ -556,7 +591,7 @@ async function askStreaming(question) {
   try {
     res = await fetch(API_BASE + '/api/ask/stream', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({ ...sel(), question, top_k: +$('askTopK').value,
                              use_llm: $('askLlm').value === 'true' }),
     });
@@ -564,6 +599,12 @@ async function askStreaming(question) {
     showApiBanner(true, e.message);
     setStatus('askSpin', 'askStatus', '', false);
     showErr('askResult', `请求失败：${e.message}`);
+    return;
+  }
+  if (res.status === 401) {
+    showApiBanner(true, '未授权：请在下方填写访问令牌（API_AUTH_TOKEN）');
+    setStatus('askSpin', 'askStatus', '', false);
+    showErr('askResult', '未授权：缺少或无效的访问令牌，请在页面上方填写后重试。');
     return;
   }
   if (!res.ok) {
@@ -1057,6 +1098,10 @@ $('apiBaseClear').onclick = async () => {
   $('apiBaseInput').value = API_BASE;
   await boot();
 };
+$('apiTokenSave').onclick = async () => {
+  setApiToken($('apiTokenInput').value);
+  await boot();
+};
 
 /* ---------------- 启动 ---------------- */
 $('certSelect').addEventListener('change', renderSubjects);
@@ -1089,6 +1134,10 @@ async function boot() {
     await $('userSelect').onchange();
   }
 }
+
+// 回填已保存的地址与令牌
+$('apiBaseInput').value = API_BASE;
+$('apiTokenInput').value = API_TOKEN;
 
 // 页面以 file:// 打开时立刻给出指引，不必等用户点到某个功能才报错
 if (location.protocol === 'file:') {

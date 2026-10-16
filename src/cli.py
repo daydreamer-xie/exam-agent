@@ -373,14 +373,23 @@ def cmd_serve(args) -> int:
         return 1
 
     from src.api.app import create_app
+    from src.api.security import assert_safe_bind, auth_token
 
-    app = create_app()
     host = args.host
     port = args.port
+
+    # 安全守卫：监听非本机地址却无令牌时拒绝启动，避免大模型额度被任意消耗
+    problem = assert_safe_bind(host)
+    if problem:
+        print(problem)
+        return 2
+
+    app = create_app()
     print("\n" + "=" * 74)
     print(f"🚀 启动 Web API：http://{host}:{port}")
     print(f"   接口文档：http://{host}:{port}/docs")
-    print(f"   健康检查：http://{host}:{port}/health")
+    print(f"   健康检查：http://{host}:{port}/api/health")
+    print(f"   访问令牌：{'已启用（/api/* 需携带令牌）' if auth_token() else '未启用（仅限本机使用）'}")
     print("=" * 74)
     uvicorn.run(
         app,

@@ -60,6 +60,14 @@ def create_app() -> FastAPI:
         redoc_url=None,
     )
 
+    # ---------------- 鉴权与访问控制 ----------------
+    # ⚠️ 必须在 CORS 之前安装：Starlette 中**后添加的中间件更靠外层**，
+    # 只有让 CORS 在最外层，401/429 这些由鉴权层提前返回的响应才会带上
+    # CORS 头；否则浏览器只会看到一个不含详情的跨源错误，无法提示"令牌无效"。
+    from src.api.security import install_security
+
+    install_security(app)
+
     # ---------------- CORS ----------------
     # 为什么需要：用户很可能**直接双击打开** src/api/templates/index.html
     # （file:// 协议）。此时浏览器把页面源当作 `null`，对 /api/* 的跨源
@@ -148,6 +156,14 @@ def main() -> int:
     parser.add_argument("--reload", action="store_true", help="代码变更自动重载（开发用）")
     args = parser.parse_args()
 
+    # 安全守卫：监听非本机地址却无令牌时拒绝启动，避免额度被任意消耗
+    from src.api.security import assert_safe_bind, auth_token
+
+    problem = assert_safe_bind(args.host)
+    if problem:
+        print(problem)
+        return 2
+
     print("=" * 70)
     print("🎓 考证智能备考系统 Web 服务")
     print("=" * 70)
@@ -155,6 +171,7 @@ def main() -> int:
     print(f"  Web 页面 : http://{args.host}:{args.port}/")
     print(f"  数据目录 : {Config.DATA_DIR}")
     print(f"  大模型   : {'已配置' if Config.has_llm_credentials() else '未配置（可用 use_llm=false）'}")
+    print(f"  访问令牌 : {'已启用（/api/* 需携带令牌）' if auth_token() else '未启用（仅限本机使用）'}")
     print("=" * 70)
 
     uvicorn.run(
