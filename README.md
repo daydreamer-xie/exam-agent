@@ -29,11 +29,20 @@
 
 ---
 
+> 🔐 **安全提示**：`.env`（含 API Key）与 `data/`（教材真题、用户进度）**不入库**。
+> 克隆后请 `cp .env.example .env` 并填入自己的 Key，再启用密钥拦截钩子
+> `git config core.hooksPath .githooks`。详见
+> [docs/安全与部署说明.md](docs/安全与部署说明.md)。
+
 ## 快速开始
 
 ```powershell
-# 0) 环境（本仓库自带 .venv，Python 3.12.5）
+# 0) 环境（仓库不含虚拟环境与依赖，需自行创建，Python 3.12+）
+python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
+
+# 0.5) 配置密钥（.env 不入库）
+Copy-Item .env.example .env    # 然后编辑 .env 填入 DEEPSEEK_API_KEY
 
 # 1) 把旧版扁平数据迁移到「证书/科目」分层布局（默认复制，不动原文件）
 .\.venv\Scripts\python.exe -m src.cli migrate
