@@ -92,6 +92,9 @@ class Config:
     COLLECTION_NAME = os.getenv("COLLECTION_NAME", "exam_textbook")
     BM25_INDEX_DIR = str(_data_path / "index" / "bm25")
 
+    # 题库数据库（教材段落 + 真题 + 归因），单库多证书共存
+    DATABASE_PATH = str(_data_path / "exam_agent.db")
+
     # 输出路径
     PREDICTION_DIR = str(_data_path / "processed" / "predictions")
     PLAN_DIR = str(_data_path / "processed" / "plans")
@@ -167,6 +170,11 @@ class Config:
     @classmethod
     def prediction_path(cls, certificate: str, subject: str) -> Path:
         return Path(cls.PREDICTION_DIR) / certificate / f"{subject}_prediction.json"
+
+    @classmethod
+    def paragraph_prediction_path(cls, certificate: str, subject: str) -> Path:
+        """段落级预测结果（与章节级预测并存，便于对比）"""
+        return Path(cls.PREDICTION_DIR) / certificate / f"{subject}_paragraph_prediction.json"
 
     @classmethod
     def plan_path(cls, certificate: str, subject: str) -> Path:

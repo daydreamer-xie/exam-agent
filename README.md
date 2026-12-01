@@ -47,8 +47,13 @@ Copy-Item .env.example .env    # 然后编辑 .env 填入 DEEPSEEK_API_KEY
 # 1) 把旧版扁平数据迁移到「证书/科目」分层布局（默认复制，不动原文件）
 .\.venv\Scripts\python.exe -m src.cli migrate
 
-# 2) 构建数据库：教材分块 + 真题结构化
+# 2) 构建检索数据：教材分块 + 真题结构化
 .\.venv\Scripts\python.exe -m src.cli build --cert 一建
+
+# 2b) 构建段落级题库数据库（教材逐段落 + 真题 + 真题→段落归因）
+#     产物：data/exam_agent.db（19 MB / 一建四科约 2.9 万段）
+.\.venv\Scripts\python.exe -m src.cli db build --cert 一建
+.\.venv\Scripts\python.exe -m src.cli db stats
 
 # 3) 查看结果
 .\.venv\Scripts\python.exe -m src.cli layout    # 数据分层结构
@@ -63,7 +68,8 @@ Copy-Item .env.example .env    # 然后编辑 .env 填入 DEEPSEEK_API_KEY
 # 6) 基于教材回答（带出处，依赖图表会提示结合原表/原图）
 .\.venv\Scripts\python.exe -m src.cli ask --cert 一建 --subject 管理 -q "根据表1.1-1，机场项目的最低资本金比例是多少？"
 
-# 7) 考点预测（--no-llm 只用统计基线，零 API 费用）
+# 7) 考点预测——默认精确到教材自然段，附原文与命中真题
+#    （--no-llm 只用统计基线，零 API 费用；--granularity chapter 切回旧版章节级）
 .\.venv\Scripts\python.exe -m src.cli predict --cert 一建 --subject 管理 --show-usage
 
 # 8) 测评 + 计划（一键跑通）
@@ -102,10 +108,12 @@ Copy-Item .env.example .env    # 然后编辑 .env 填入 DEEPSEEK_API_KEY
 GET  /api/health              健康检查（含 LLM 是否就绪）
 GET  /api/certificates        证书与科目清单（10 个证书）
 GET  /api/status              各证书/科目数据完备度
+GET  /api/db/stats            ★ 题库数据库统计（段落/表格/真题/归因覆盖率）
 POST /api/retrieve            教材检索（带出处、图表类型）
 POST /api/ask                 教材问答（严格限定证据，证据不足会明说）
 POST /api/ask/stream          ★ 流式问答（SSE：meta / delta / done）
-POST /api/predict             考点预测（教材范围内推理，附原文依据）
+POST /api/predict             考点预测（章节级，教材范围内推理，附原文依据）
+POST /api/predict/paragraph   ★ 段落级预测（精确到自然段，附原文+命中真题+知识点）
 POST /api/evaluate/generate   生成测评题（不下发答案）
 POST /api/evaluate/submit     提交评分（返回章节级薄弱点）
 POST /api/plan                学习计划（可解释的时间分配）
@@ -193,12 +201,16 @@ exam_agent/
 │  ├─ cli.py                 统一命令行入口（含 serve 启动 Web）
 │  ├─ api/                   ★ Web 层（FastAPI）
 │  │  ├─ app.py              应用组装 + CORS + 启动入口
-│  │  ├─ routes.py           核心业务路由（12 个接口）
+│  │  ├─ routes.py           核心业务路由（14 个接口）
 │  │  ├─ routes_users.py     用户/进度 + SSE 流式问答
 │  │  ├─ schemas.py          Pydantic 请求/响应模型
 │  │  ├─ services.py         重对象缓存（检索器/各 Agent）
 │  │  └─ templates/index.html 轻量 Web 页面（单文件 + 原生 JS，8 个功能页）
 │  ├─ progress.py            ★ 用户与学习进度存储（原子写 JSON）
+│  ├─ db/                    ★ SQLite 题库数据库
+│  │  ├─ schema.py          表结构（段落/真题/归因多对多，WAL + 作用域隔离）
+│  │  ├─ builder.py         教材逐段落 + 真题入库 + 段落归因（BM25 重排）
+│  │  └─ repository.py      段落热度矩阵 / 上下文 / 命中真题查询
 │  ├─ loaders/
 │  │  ├─ docx_parser.py      ★ docx 结构化解析（段落/表格/图片 + 拆内联标注）
 │  │  ├─ doc_cleaner.py      ★ 去水印 / 去乱码 / 版式噪声
@@ -211,7 +223,8 @@ exam_agent/
 │  │     └─ vector_store.py  Chroma 向量库
 │  ├─ agents/
 │  │  ├─ base.py             公共数据加载/落盘
-│  │  ├─ predictor.py        ★ 考点预测（教材约束 + 证据链）
+│  │  ├─ predictor.py        考点预测（章节级，教材约束 + 证据链）
+│  │  ├─ paragraph_predictor.py ★ 段落级预测（原文 + 命中真题 + 知识点）
 │  │  ├─ evaluator.py        ★ 水平测评（章节级薄弱点）
 │  │  ├─ planner.py          ★ 学习计划（时间分配 + 结构化计划）
 │  │  ├─ reviewer.py         数据复核
@@ -391,11 +404,25 @@ Otsu 自适应二值化、中文去空格（Tesseract 会在字间插空格，�
 
 ### 8. 预测：教材范围约束 + 可核验证据
 
-- 章节体系**动态取自本教材**，不再使用写死的管理科目词表；
-- 每道真题经检索映射到教材章节，形成「年份 × 章节」考点分布矩阵；
-- 预测前检索候选章节的**教材原文**，要求模型只在该范围内推理；
-- 输出强制结构化 JSON，**每个考点都带教材原文引用**；
-- 解析失败或未配置 Key 时自动回退为**统计基线**。
+系统提供两级粒度，`predict` 命令与 `/api/predict` 默认为**段落级**：
+
+**段落级（默认，`src/agents/paragraph_predictor.py`）**
+- 教材按**自然段**入库（`data/exam_agent.db`，一建四科约 2.9 万段），
+  每段保留章/节/小节层级与段序；
+- 真题经段落级 BM25 召回 + 「答案文本命中 / 小节名命中」重排，
+  归因到具体段落（一建前三科 100%，机电 88.6%），
+  并自动对小标题段、图题段降权，避免预测复述标题；
+- 先按小节聚合锁定高频命题区，再下沉到区内高频段，
+  统计「年份 × 段落」热度矩阵（避免单段样本过少的噪声）；
+- 每条预测附带：**段落原文 quote + 教材定位 + 历年命中真题 + 可考知识点**；
+- 大模型只能用 `ref`（P1…Pn）引用给定段落，
+  **引用不存在的段落一律丢弃**，从机制上杜绝编造出处；
+- 无 API Key 时回退统计基线，仍输出段落原文与数字型关键事实。
+
+**章节级（`--granularity chapter`，旧版）**
+- 章节体系动态取自本教材，不使用写死的科目词表；
+- 每道真题映射到教材章节形成「年份 × 章节」矩阵；
+- 输出强制结构化 JSON，每个考点带教材原文引用。
 
 ### 9. 学习计划：可解释的时间分配
 
@@ -456,11 +483,14 @@ FastAPI + Jinja2，与 CLI **共用同一套服务层**（`src/api/services.py` 
 python -m src.cli certs                              列出已登记证书
 python -m src.cli migrate [--dry-run] [--move]       迁移旧布局
 python -m src.cli build --cert 一建 [--subject 管理] [--vector]
+python -m src.cli db build --cert 一建 [--subject 管理] [--top-k 3]   构建段落级题库
+python -m src.cli db stats                           查看题库统计
 python -m src.cli layout | status                    分层结构与完备度
 python -m src.cli probe <文件...> [--dir 目录] [--json]   入库前预检
 python -m src.cli retrieve -q "关键词" [-k 5] [--chapter 第4章] [--vector]
 python -m src.cli ask -q "问题" [-k 6] [--no-llm] [--show-usage]
 python -m src.cli predict [--no-llm] [--target-year 2026] [--show-usage]
+  # 默认段落级；可加 [--granularity chapter] [--window 3] [--top-n 18]
 python -m src.cli evaluate [-n 10] [--auto] [--show-details]
 python -m src.cli plan --daily-hours 3 --days 90 [--no-llm]
 python -m src.cli full -n 10 --daily-hours 3 --days 90
@@ -483,7 +513,12 @@ python -m src.api.app [--host 127.0.0.1] [--port 8000] [--reload]   启动 Web �
 .\.venv\Scripts\python.exe tests\test_users.py             # 16 项：证书扩充/用户进度/SSE 流式
 .\.venv\Scripts\python.exe tests\test_predictor.py         #  5 项：预测（离线）
 .\.venv\Scripts\python.exe tests\test_exam_loader.py       #  5 项：解析（含选项硬断言）
+.\.venv\Scripts\python.exe tests\test_security.py          #  8 项：鉴权/限流/启动守卫
+.\.venv\Scripts\python.exe tests\test_paragraph_db.py      # 30 项：段落题库与段落级预测
 ```
+
+`test_paragraph_db.py` 依赖已建库（`python -m src.cli db build --cert 一建`）；
+其余测试各自构建独立测试数据，可重复运行。
 
 `test_api.py` 与 `test_users.py` 各自构建独立数据库（`_api_test_data/`、
 `_user_test_data/`），**不触碰 `data/`**，可用 `API_TEST_DATA` /

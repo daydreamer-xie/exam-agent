@@ -62,6 +62,16 @@ from fastapi.testclient import TestClient  # noqa: E402
 from src.api.app import app  # noqa: E402
 
 client = TestClient(app)
+
+# 鉴权启用后测试客户端需携带令牌（从 .env 读取，与运行时一致）
+from pathlib import Path as _Path  # noqa: E402
+from dotenv import load_dotenv as _load_dotenv  # noqa: E402
+
+_load_dotenv(_Path(__file__).resolve().parents[1] / ".env", override=False)
+_TOKEN = os.getenv("API_AUTH_TOKEN")
+if _TOKEN:
+    client.headers.update({"Authorization": f"Bearer {_TOKEN}"})
+
 _HEALTH = client.get("/api/health").json()
 LLM = bool(_HEALTH.get("llm_ready"))
 

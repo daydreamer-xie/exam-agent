@@ -190,6 +190,66 @@ def plan_prompt(
 
 
 # ----------------------------------------------------------------------
+# 段落级考点预测
+# ----------------------------------------------------------------------
+PARAGRAPH_PREDICT_PROMPT = """你是{cert_name}考试命题研究专家。
+下面给出教材中「近年真题命中最多」的 {n} 个**段落**（含原文与命中真题）。
+请据此预测 {target_year} 年该科目最可能考查的**具体知识点**。
+
+【硬性约束】
+1. 只能从给定段落中选取，必须用 ref 字段标明出处（如 "P3"），不得虚构段落；
+2. topic 要落到可作答的具体知识点（如"水泥项目最低资本金比例为35%"），
+   禁止只写章名/节名/泛泛主题；
+3. knowledge_points 必须是该段原文能直接支撑的事实、数字、条件或分类；
+4. 若某段落证据不足以支撑预测，就不要选它——宁缺毋滥。
+
+【科目】{subject}
+【真题年份】{years}｜总题量 {total_questions}
+【段落候选】
+{paragraph_blocks}
+
+【输出要求】
+只输出 JSON，不要任何解释文字或 Markdown 围栏：
+{{
+  "predictions": [
+    {{
+      "ref": "P3",
+      "topic": "具体知识点（一句话，可独立成题）",
+      "knowledge_points": ["该段可考的具体事实/数字/条件"],
+      "probability": "高|中|低",
+      "reason": "结合该段历年命中情况与命题趋势说明理由",
+      "confidence_score": 0.0
+    }}
+  ],
+  "reasoning": "整体推理过程（150字内）",
+  "study_tips": "针对这些段落的背诵与练习建议（150字内）"
+}}
+
+请给出 8-15 条，按可能性从高到低排列。"""
+
+
+def paragraph_predict_prompt(
+    cert_name: str,
+    target_year: int,
+    subject: str,
+    years,
+    total_questions: int,
+    paragraph_blocks: str,
+    n: int,
+) -> str:
+    """段落级预测提示词（ref 机制避免模型编造不存在的段落 ID）"""
+    return PARAGRAPH_PREDICT_PROMPT.format(
+        cert_name=cert_name,
+        target_year=target_year,
+        subject=subject,
+        years=years,
+        total_questions=total_questions,
+        paragraph_blocks=paragraph_blocks,
+        n=n,
+    )
+
+
+# ----------------------------------------------------------------------
 # 真题复核
 # ----------------------------------------------------------------------
 REVIEW_ANALYSIS_PROMPT = """以下是{cert_label}考试的真题，缺少解析。请依据教材原文写出简洁解析。

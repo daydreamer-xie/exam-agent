@@ -196,6 +196,68 @@ def predict(req: S.PredictRequest) -> S.PredictResponse:
 
 
 # ----------------------------------------------------------------------
+# 题库数据库 / 段落级预测
+# ----------------------------------------------------------------------
+@router.get("/db/stats", tags=["数据库"])
+def db_stats() -> List[Dict[str, Any]]:
+    """题库数据库统计：教材段落、表格/图片、真题量与段落归因覆盖率"""
+    from src.db.builder import database_stats
+
+    return database_stats()
+
+
+@router.post(
+    "/predict/paragraph",
+    response_model=S.ParagraphPredictResponse,
+    tags=["预测"],
+)
+def predict_paragraph(req: S.ParagraphPredictRequest) -> S.ParagraphPredictResponse:
+    """
+    段落级考点预测。
+
+    与 `/api/predict` 的区别：输出精确到**教材自然段**，每条预测都附带：
+      - 段落原文（quote）
+      - 教材定位（章/节/小节/段序）
+      - 该段落历年命中的真题与答案
+      - 可派生的具体知识点（knowledge_points）
+
+    依赖 `python -m src.cli db build` 生成的题库数据库。
+    """
+    from src.agents.paragraph_predictor import ParagraphPredictor
+
+    cert, subj = _resolve(req.certificate, req.subject)
+    if req.use_llm and not container.llm_ready():
+        raise HTTPException(
+            status_code=503,
+            detail="未配置大模型 API Key。可设 use_llm=false 只取统计基线。",
+        )
+
+    agent = ParagraphPredictor(use_llm=req.use_llm)
+    result = agent.predict(
+        cert,
+        subj,
+        target_year=req.target_year,
+        window=req.window,
+        top_n=req.top_n,
+    )
+    if "error" in result:
+        raise HTTPException(status_code=409, detail=result["error"])
+    return S.ParagraphPredictResponse(
+        certificate=cert.name,
+        subject=subj.name,
+        target_year=result["target_year"],
+        based_on_years=result.get("based_on_years", []),
+        scope_summary=result.get("scope_summary", {}),
+        section_hotspots=result.get("section_hotspots", []),
+        predictions=result.get("predictions", []),
+        generated_by=result.get("generated_by", ""),
+        reasoning=result.get("reasoning", ""),
+        study_tips=result.get("study_tips", ""),
+        usage=result.get("usage", {}),
+    )
+
+
+# ----------------------------------------------------------------------
 # 测评
 # ----------------------------------------------------------------------
 @router.post("/evaluate/generate", response_model=S.GenerateTestResponse, tags=["测评"])

@@ -144,6 +144,31 @@ class PredictResponse(BaseModel):
     usage: Dict[str, Any] = {}
 
 
+class ParagraphPredictRequest(BaseModel):
+    """段落级预测请求（默认粒度精确到教材自然段）"""
+    certificate: str = "一建"
+    subject: str = "管理"
+    target_year: Optional[int] = Field(default=None, ge=2000, le=2100)
+    use_llm: bool = True
+    window: int = Field(default=3, ge=1, le=10, description="热度统计时间窗口（年）")
+    top_n: int = Field(default=18, ge=5, le=50, description="候选段落数")
+
+
+class ParagraphPredictResponse(BaseModel):
+    certificate: str
+    subject: str
+    target_year: int
+    granularity: str = "paragraph"
+    based_on_years: List[int] = []
+    scope_summary: Dict[str, Any] = {}
+    section_hotspots: List[Dict[str, Any]] = []
+    predictions: List[Dict[str, Any]] = []
+    generated_by: str
+    reasoning: str = ""
+    study_tips: str = ""
+    usage: Dict[str, Any] = {}
+
+
 # ----------------------------------------------------------------------
 # 测评
 # ----------------------------------------------------------------------

@@ -114,6 +114,52 @@ def cmd_build(args) -> int:
     return 0
 
 
+def cmd_db(args) -> int:
+    """题库数据库：build / stats"""
+    from src.db.builder import build_database, database_stats
+
+    if args.db_action == "stats":
+        rows = database_stats()
+        print("\n" + "=" * 96)
+        print("🗄️  题库数据库统计")
+        print("=" * 96)
+        if not rows:
+            print("  数据库为空。请先执行：python -m src.cli db build --cert 一建")
+            return 0
+        print(f"  {'证书/科目':<24}{'段落':>7}{'表格':>6}{'图片':>6}{'字数':>10}{'真题':>7}{'已归因':>8}")
+        print("-" * 96)
+        for r in rows:
+            name = f"{r['certificate_id']}/{r['subject_id']}"
+            rate = r["mapped"] / r["questions"] if r["questions"] else 0.0
+            print(
+                f"  {name:<24}{r['paragraphs']:>7}{r['tables']:>6}{r['images']:>6}"
+                f"{r['chars']:>10}{r['questions']:>7}{r['mapped']:>8}  ({rate:.0%})"
+            )
+        print("=" * 96)
+        return 0
+
+    results = build_database(
+        args.cert,
+        args.subject,
+        rebuild=not args.no_rebuild,
+        top_k=args.top_k,
+    )
+    if not results:
+        print("⚠️ 没有可建库的数据。请先执行 migrate 或放入 raw/{textbook,exams}/")
+        return 1
+    print("\n" + "=" * 96)
+    print("📊 建库结果")
+    print("=" * 96)
+    for r in results:
+        print(
+            f"  {r['certificate_id']}/{r['subject_id']:<12} "
+            f"段落 {r['paragraphs']:>5}｜真题 {r['questions']:>4}｜"
+            f"归因 {r['mapped']:>4} ({r['mapping_rate']:.1%})"
+        )
+    print("=" * 96)
+    return 0
+
+
 def cmd_layout(args) -> int:
     from src.library import print_layout
 
@@ -151,9 +197,31 @@ def cmd_retrieve(args) -> int:
 
 
 def cmd_predict(args) -> int:
+    cert, subj = _resolve(args)
+
+    # 段落级是默认粒度：章节级太粗（一章几十页），对备考几乎无指导价值。
+    # 保留 chapter 选项仅用于与旧结果对比。
+    if getattr(args, "granularity", "paragraph") == "paragraph":
+        from src.agents.paragraph_predictor import ParagraphPredictor
+
+        agent = ParagraphPredictor(use_llm=not args.no_llm)
+        result = agent.predict(
+            cert,
+            subj,
+            target_year=args.target_year,
+            window=args.window,
+            top_n=args.top_n,
+        )
+        if "error" in result:
+            return 1
+        agent.save(result)
+        ParagraphPredictor.print_predictions(result, top_n=10)
+        if args.show_usage and result.get("usage"):
+            print(f"\n  大模型用量：{result['usage']}")
+        return 0
+
     from src.agents.predictor import PredictorAgent
 
-    cert, subj = _resolve(args)
     agent = PredictorAgent(use_llm=not args.no_llm)
     result = agent.predict(cert, subj, target_year=args.target_year)
     if "error" in result:
@@ -451,6 +519,21 @@ def build_parser() -> argparse.ArgumentParser:
                    help="同时构建向量库（需本地 embedding 模型，较慢）")
     p.set_defaults(func=cmd_build)
 
+    # db：教材段落 + 真题 + 归因 的 SQLite 数据库
+    db_sub = sub.add_parser("db", help="题库数据库（教材段落 + 真题 + 段落归因）")
+    db_cmd = db_sub.add_subparsers(dest="db_action", required=True)
+
+    p_db_build = db_cmd.add_parser("build", help="从 raw 文档建库（幂等，按科目重建）")
+    _add_common(p_db_build)
+    p_db_build.add_argument("--top-k", type=int, default=3,
+                            help="每道真题归因的段落数（默认 3）")
+    p_db_build.add_argument("--no-rebuild", action="store_true",
+                            help="不清空已有数据，仅追加（一般不需要）")
+    p_db_build.set_defaults(func=cmd_db)
+
+    p_db_stats = db_cmd.add_parser("stats", help="查看库内段落/真题/归因统计")
+    p_db_stats.set_defaults(func=cmd_db)
+
     # layout / status
     p = sub.add_parser("layout", help="打印数据分层结构")
     p.set_defaults(func=cmd_layout)
@@ -484,11 +567,15 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_probe)
 
     # predict
-    p = sub.add_parser("predict", help="考点预测")
+    p = sub.add_parser("predict", help="考点预测（默认精确到教材段落）")
     _add_common(p)
     p.add_argument("--target-year", type=int, default=None, help="预测目标年份")
     p.add_argument("--no-llm", action="store_true", help="只用统计基线，不调用大模型")
     p.add_argument("--show-usage", action="store_true", help="显示大模型用量")
+    p.add_argument("--granularity", choices=["paragraph", "chapter"], default="paragraph",
+                   help="预测粒度：paragraph=教材段落（默认），chapter=旧版章节级")
+    p.add_argument("--window", type=int, default=3, help="热度统计的时间窗口（年，默认 3）")
+    p.add_argument("--top-n", type=int, default=18, help="候选段落数（默认 18）")
     p.set_defaults(func=cmd_predict)
 
     # evaluate
@@ -551,6 +638,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         ("force", False), ("dry_run", False), ("move", False),
         ("host", "127.0.0.1"), ("port", 8000), ("reload", False),
         ("log_level", "info"),
+        # 段落级预测 / 题库数据库
+        ("granularity", "paragraph"), ("window", 3), ("top_n", 18),
+        ("db_action", "build"), ("top_k", 3), ("no_rebuild", False),
     ):
         if not hasattr(args, attr):
             setattr(args, attr, default)

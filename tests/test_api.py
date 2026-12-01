@@ -45,6 +45,17 @@ from fastapi.testclient import TestClient  # noqa: E402
 from src.api.app import app  # noqa: E402
 
 client = TestClient(app)
+
+# 启用 API_AUTH_TOKEN 后，测试客户端也需携带令牌，否则所有 /api/* 返回 401。
+# 从项目 .env 读取（与运行时同一来源），未配置令牌时保持原行为。
+from pathlib import Path as _Path  # noqa: E402
+from dotenv import load_dotenv as _load_dotenv  # noqa: E402
+
+_load_dotenv(_Path(__file__).resolve().parents[1] / ".env", override=False)
+_TOKEN = os.getenv("API_AUTH_TOKEN")
+if _TOKEN:
+    client.headers.update({"Authorization": f"Bearer {_TOKEN}"})
+
 _HEALTH = client.get("/api/health").json()
 LLM = bool(_HEALTH.get("llm_ready"))
 
