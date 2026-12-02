@@ -130,31 +130,76 @@ def _looks_like_question(text: str) -> bool:
     return len(statements) <= 1
 
 
-def pick_topic(text: str, facts: List[str], max_len: int = 56) -> str:
+def _is_figure_ref(s: str) -> bool:
+    """
+    判断句子是否只是在指代图/表。
+
+    "图4.3-6所示…"、"例如在图4.3-10所示…"、"下面以图4.3-9为例…"
+    这类句子即使含知识点，也依赖图形才能读懂，不适合当考点标题
+    （考生看到标题时手里没有那张图）。
+    """
+    if re.match(r"^\s*(如图|见图|图\s*\d|表\s*\d)", s):
+        return True
+    # 句首 20 字内出现「图/表 + 编号」即视为图文引用
+    return bool(re.search(r"[图表]\s*\d+[.\-－]", s[:20]))
+
+
+_ENUM_PREFIX_RE = re.compile(r"^\s*([①②③④⑤⑥⑦⑧⑨⑩]|[（(]\d+[）)]|\d+[.、])")
+# 解析残留的异常符号（"线路心一@-"）：教材 OCR/转换噪声，不适合当考点标题
+_GARBLE_RE = re.compile(r"[@#\\^~|]|\uFFFD")
+
+
+def _clip_topic(s: str, max_len: int) -> str:
+    """超长标题在标点处截断，避免"……施工单位技术"这种半句尾巴"""
+    s = (s or "").strip()
+    if len(s) <= max_len:
+        return s
+    cut = s[:max_len]
+    for sep in ("；", "，", "。", "、", ",", ";"):
+        idx = cut.rfind(sep)
+        if idx >= int(max_len * 0.5):
+            return cut[:idx] + "…"
+    return cut + "…"
+
+
+def pick_topic(text: str, facts: List[str], max_len: int = 70) -> str:
     """
     为统计基线挑一个"像考点"的标题。
 
-    直接取段首句有两个坑：
-      - 段首可能是"①建筑机电设备吊装。"这种碎片，读起来不像考点；
-      - 也可能是案例题的疑问句（"是否需要专家论证?说明理由。"），
-        那是题目不是知识点。
-    优先级：含数字的事实句 > 陈述句 > 段首兜底。
+    直接取段首句有三个坑：
+      - 段首可能是"①建筑机电设备吊装。"这种带序号的碎片；
+      - 可能是案例题的疑问句（"是否需要专家论证?说明理由。"），
+        那是题目不是知识点；
+      - 可能是"图4.3-6所示…"这种依赖图形才读得懂的指代句。
+    优先级：含数字的事实句 > 陈述句 > 段首兜底，后两类都做上述过滤。
     """
     for f in facts:
         s = f.strip()
-        if 12 <= len(s) <= max_len:
-            return s
+        if not (10 <= len(s) <= max_len):
+            continue
+        if (
+            _is_figure_ref(s)
+            or _ENUM_PREFIX_RE.match(s)
+            or _GARBLE_RE.search(s)
+        ):
+            continue
+        return _clip_topic(s, max_len)
 
     for sent in re.split(r"(?<=[。；])", text or ""):
         s = sent.strip()
-        if not (12 <= len(s) <= max_len):
+        if not (10 <= len(s) <= max_len):
             continue
-        if s.endswith(("？", "?")):
+        if (
+            s.endswith(("？", "?"))
+            or _is_figure_ref(s)
+            or _ENUM_PREFIX_RE.match(s)
+            or _GARBLE_RE.search(s)
+        ):
             continue
-        return s
+        return _clip_topic(s, max_len)
 
     head = re.split(r"(?<=[。；])", text or "")[0].strip()
-    return (head or text or "")[:40]
+    return _clip_topic(head or text or "", 40)
 
 
 class ParagraphPredictor:
