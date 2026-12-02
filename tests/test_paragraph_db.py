@@ -73,8 +73,11 @@ def main() -> int:
 
     stats = repo.paragraph_stats(conn, cert.id, subj.id, window=3)
     check("段落热度统计非空", len(stats) > 100, str(len(stats)))
-    check("热度按 recent 降序", all(
-        stats[i]["recent"] >= stats[i + 1]["recent"] for i in range(len(stats) - 1)
+    # 排序口径已从"原始命中次数"改为"题型加权热度"（案例题 2.0 / 多选 1.5），
+    # 因此这里断言加权值单调递减，而不是 recent 单调递减。
+    check("热度按加权值降序", all(
+        stats[i]["weighted_recent"] >= stats[i + 1]["weighted_recent"]
+        for i in range(len(stats) - 1)
     ))
     check("统计含年份分布", all(isinstance(s["yearly"], dict) for s in stats[:20]))
 
@@ -108,11 +111,71 @@ def main() -> int:
     captions = [t for t in top_texts if re.match(r"^\s*[图表]\s*\d+[.\-－—]", t)]
     check("归因未把图题排进 Top15", not captions, str(captions[:2]))
 
+    # 4.5) 案例题：uid 唯一 + 多子问题跨段归因 + 题型加权
+    from src.db.builder import answer_sentences, split_case_questions
+    from src.db.repository import qtype_weight
+
+    case_total = conn.execute(
+        "SELECT COUNT(*) FROM questions WHERE qtype LIKE '%案例%'"
+    ).fetchone()[0]
+    # 一建机电 5 年 × 5 道案例题；若 uid 冲突未修，会被覆盖成 5 道
+    check("案例题未因 uid 冲突被覆盖", case_total >= 25, str(case_total))
+
+    dup = conn.execute(
+        "SELECT COUNT(*) FROM ("
+        "  SELECT year, qtype, q_index, COUNT(*) c FROM questions"
+        "  WHERE qtype LIKE '%案例%' GROUP BY year, qtype, q_index HAVING c > 1)"
+    ).fetchone()[0]
+    check("案例题序号在同一年内唯一", dup == 0, str(dup))
+
+    multi = conn.execute(
+        "SELECT AVG(n) FROM ("
+        "  SELECT q.id, COUNT(qp.paragraph_id) n FROM questions q"
+        "  JOIN question_paragraphs qp ON qp.question_id=q.id"
+        "  WHERE q.qtype LIKE '%案例%' GROUP BY q.id)"
+    ).fetchone()[0] or 0
+    check("案例题平均归因到多段", multi >= 3, f"{multi:.1f}")
+
+    check(
+        "题型权重：案例题 > 多选 > 单选",
+        qtype_weight("案例题") > qtype_weight("多选题") > qtype_weight("单选题"),
+        f"{qtype_weight('案例题')}/{qtype_weight('多选题')}/{qtype_weight('单选题')}",
+    )
+    check("未登记题型按 1.0", qtype_weight("未知题型") == 1.0)
+    check(
+        "热度含加权字段",
+        all("weighted_recent" in s and "weighted_total" in s for s in stats[:20]),
+    )
+    check(
+        "热度按加权值降序",
+        all(
+            stats[i]["weighted_recent"] >= stats[i + 1]["weighted_recent"]
+            for i in range(min(20, len(stats) - 1))
+        ),
+    )
+    check(
+        "热度含题型构成",
+        all(isinstance(s.get("type_counts"), dict) for s in stats[:20]),
+    )
+
+    nav = conn.execute(
+        "SELECT COUNT(*) FROM paragraphs WHERE section LIKE '%扫码%' "
+        "OR section LIKE '%新课%' OR subsection LIKE '%扫码%'"
+    ).fetchone()[0]
+    check("导航型小节名已清理", nav == 0, str(nav))
+
+    subs = split_case_questions("背景资料。\n【问题2】第二问?\n【问题3】第三问?")
+    check("案例题按子问题拆分", len(subs) == 3, str(subs))
+    sents = answer_sentences("(1)这是第一个答案要点内容。 (2)这是第二个答案要点内容。")
+    check("答案按分点切句", len(sents) >= 2, str(sents))
+
     # 5) 段落级预测（统计基线，不耗 API）
     from src.agents.paragraph_predictor import (
         ParagraphPredictor,
+        _looks_like_question,
         extract_key_facts,
         extract_quote,
+        pick_topic,
     )
 
     quote = extract_quote("第一句。第二句是答案 35%。第三句。", [], max_len=12)
@@ -120,6 +183,17 @@ def main() -> int:
 
     facts = extract_key_facts("水泥项目的最低资本金比例为35%。这是明确规定。")
     check("数字型要点可抽取", any("35%" in f for f in facts), str(facts))
+
+    topic = pick_topic("①短碎片。混凝土强度等级不应低于C30，且保护层厚度不小于25mm。", [])
+    check("topic 跳过碎片取陈述句", "C30" in topic, topic)
+    check(
+        "疑问句识别（含'说明理由。'结尾）",
+        _looks_like_question("是否需要进行专家论证?说明理由。"),
+    )
+    check(
+        "陈述句不误判为疑问句",
+        not _looks_like_question("施工技术交底的依据包括施工组织设计。"),
+    )
 
     agent = ParagraphPredictor(use_llm=False)
     result = agent.predict(cert, subj, window=3, top_n=12)

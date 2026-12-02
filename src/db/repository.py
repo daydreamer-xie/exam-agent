@@ -19,7 +19,26 @@ from typing import Any, Dict, List, Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
+from config import Config  # noqa: E402
 from src.db.schema import connect  # noqa: E402
+
+
+def qtype_weight(qtype: str) -> float:
+    """
+    题型权重：案例题 > 多选题 > 单选题。
+
+    统计"段落热度"时若按命中次数同权，一道综合案例题（跨多个知识点、
+    分值最高）与一道单选等价，会把真正的大分值考点稀释掉。
+    未登记的题型按 1.0 处理。
+    """
+    weights = getattr(Config, "QTYPE_WEIGHTS", {}) or {}
+    if qtype in weights:
+        return float(weights[qtype])
+    # 兼容"案例分析题"/"实务操作题"这类带后缀的写法
+    for key, w in weights.items():
+        if key and key in (qtype or ""):
+            return float(w)
+    return 1.0
 
 
 def available_years(conn, certificate_id: str, subject_id: str) -> List[int]:
@@ -43,6 +62,11 @@ def paragraph_stats(
 
     recent 只统计最近 window 年（命题具有时效性，早年题权重应更低），
     total 为全量，便于识别"常青考点"与"新晋热点"。
+
+    同时给出两套口径：
+      - total / recent：原始命中题数（便于向用户解释"这段考过几题"）
+      - weighted_total / weighted_recent：按题型加权（案例题 2.0、多选 1.5），
+        排序与打分用这一套，避免单选淹没大分值考点。
     """
     years = available_years(conn, certificate_id, subject_id)
     recent_years = set(years[-window:]) if years else set()
@@ -51,12 +75,12 @@ def paragraph_stats(
         """
         SELECT p.id, p.chapter, p.section, p.subsection, p.breadcrumb, p.kind,
                p.seq, p.sec_seq, p.text, p.char_len,
-               q.year, COUNT(*) AS n
+               q.year, q.qtype, COUNT(*) AS n
         FROM paragraphs p
         JOIN question_paragraphs qp ON qp.paragraph_id = p.id
         JOIN questions q ON q.id = qp.question_id
         WHERE p.certificate_id = ? AND p.subject_id = ?
-        GROUP BY p.id, q.year
+        GROUP BY p.id, q.year, q.qtype
         """,
         (certificate_id, subject_id),
     ).fetchall()
@@ -79,20 +103,31 @@ def paragraph_stats(
                 "char_len": int(r["char_len"] or 0),
                 "total": 0,
                 "recent": 0,
+                "weighted_total": 0.0,
+                "weighted_recent": 0.0,
+                "type_counts": {},
                 "yearly": {},
             }
             agg[pid] = item
         n = int(r["n"] or 0)
         year = int(r["year"] or 0)
+        qtype = r["qtype"] or ""
+        w = qtype_weight(qtype) * n
         item["total"] += n
+        item["weighted_total"] += w
+        item["type_counts"][qtype] = item["type_counts"].get(qtype, 0) + n
         item["yearly"][year] = item["yearly"].get(year, 0) + n
         if year in recent_years:
             item["recent"] += n
+            item["weighted_recent"] += w
 
     out = list(agg.values())
     if only_mapped:
         out = [x for x in out if x["total"] > 0]
-    out.sort(key=lambda x: (-x["recent"], -x["total"], x["seq"]))
+    for x in out:
+        x["weighted_total"] = round(x["weighted_total"], 3)
+        x["weighted_recent"] = round(x["weighted_recent"], 3)
+    out.sort(key=lambda x: (-x["weighted_recent"], -x["weighted_total"], x["seq"]))
     return out
 
 
@@ -164,6 +199,9 @@ def section_rollup(stats: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     单段落命中 1 次的样本太稀疏，直接用段落排序会被噪声主导；
     先在小节层面确认"这块是高频命题区"，再下沉到该小节内的高频段落，
     兼顾稳定性与精细度。
+
+    聚合同时累加原始次数与题型加权分，排序以加权分为准
+    （案例题集中的小节应当优先于"只出过单选"的小节）。
     """
     buckets: Dict[str, Dict[str, Any]] = {}
     for s in stats:
@@ -176,12 +214,16 @@ def section_rollup(stats: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
                 "section": s["section"],
                 "recent": 0,
                 "total": 0,
+                "weighted_recent": 0.0,
+                "weighted_total": 0.0,
                 "paragraph_ids": [],
                 "yearly": Counter(),
             }
             buckets[key] = b
         b["recent"] += s["recent"]
         b["total"] += s["total"]
+        b["weighted_recent"] += s.get("weighted_recent", s["recent"])
+        b["weighted_total"] += s.get("weighted_total", s["total"])
         b["paragraph_ids"].append(s["paragraph_id"])
         for y, n in s["yearly"].items():
             b["yearly"][y] += n
@@ -190,8 +232,10 @@ def section_rollup(stats: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     for b in buckets.values():
         b["yearly"] = dict(sorted(b["yearly"].items()))
         b["paragraph_count"] = len(b["paragraph_ids"])
+        b["weighted_recent"] = round(b["weighted_recent"], 3)
+        b["weighted_total"] = round(b["weighted_total"], 3)
         out.append(b)
-    out.sort(key=lambda x: (-x["recent"], -x["total"]))
+    out.sort(key=lambda x: (-x["weighted_recent"], -x["weighted_total"], -x["recent"]))
     return out
 
 

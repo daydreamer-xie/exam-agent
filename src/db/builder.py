@@ -60,6 +60,23 @@ def _is_noise(text: str) -> bool:
     return any(p in t for p in _NOISE_PATTERNS)
 
 
+# 教材里被误当成「小节名」的导航标题："26年新课观看扫一扫"、"扫码听课"…
+# 它们既不是知识点也不是有效层级，留在 breadcrumb 里会让定位显示很脏。
+_NAV_HEADING_RE = re.compile(
+    r"(扫码|扫一扫|观看|新课|网校|精讲|关注|二维码|课程咨询|APP|公众号)"
+)
+
+
+def _clean_heading(name: str) -> str:
+    """清理导航型小节名（仅对短标题生效，避免误删正文标题）"""
+    t = (name or "").strip()
+    if not t:
+        return ""
+    if len(t) <= 20 and _NAV_HEADING_RE.search(t):
+        return ""
+    return t
+
+
 # ----------------------------------------------------------------------
 # 基础写入
 # ----------------------------------------------------------------------
@@ -103,6 +120,9 @@ def _upsert_chapter(
     subsection: str,
     seq: int,
 ) -> int:
+    chapter = _clean_heading(chapter)
+    section = _clean_heading(section)
+    subsection = _clean_heading(subsection)
     breadcrumb = " > ".join(p for p in (chapter, section, subsection) if p) or "正文"
     row = conn.execute(
         "SELECT id FROM chapters WHERE certificate_id=? AND subject_id=? AND breadcrumb=?",
@@ -135,6 +155,9 @@ def _insert_paragraph(
     text = (text or "").strip()
     if not text:
         return None
+    chapter = _clean_heading(chapter)
+    section = _clean_heading(section)
+    subsection = _clean_heading(subsection)
     breadcrumb = " > ".join(p for p in (chapter, section, subsection) if p)
     cur = conn.execute(
         "INSERT INTO paragraphs(certificate_id, subject_id, document_id, chapter_id, "
@@ -307,7 +330,15 @@ def build_paragraphs(conn, certificate: Certificate, subject: Subject) -> Dict[s
 # 真题
 # ----------------------------------------------------------------------
 def build_questions(conn, certificate: Certificate, subject: Subject) -> int:
-    """把结构化真题入库（优先使用复核版）"""
+    """
+    把结构化真题入库（优先使用复核版）。
+
+    序号冲突修复：案例题在解析阶段会把 `index` 记成**子问题编号**，
+    于是同一年的 5 道案例题 index 全是 1；若直接用
+    `cert:subj:year:type:index` 作 uid，后 4 道会被 ON CONFLICT 覆盖，
+    表现为"入库 175 道、库里只有 155 道"。这里按 (年份, 题型) 的出现顺序
+    重新分配序号，既保证 uid 唯一，也让"第几题"对用户可读。
+    """
     from src.agents.base import load_exam_questions
 
     questions = load_exam_questions(certificate.id, subject.id)
@@ -315,11 +346,24 @@ def build_questions(conn, certificate: Certificate, subject: Subject) -> int:
         return 0
 
     count = 0
+    used_uids: set = set()
+    seq_by_type: Dict[Tuple[int, str], int] = {}
     for q in questions:
         year = int(q.get("year") or 0)
         qtype = q.get("type") or ""
         q_index = int(q.get("index") or 0)
+        content = (q.get("content") or "").strip()
+
+        seq_by_type[(year, qtype)] = seq_by_type.get((year, qtype), 0) + 1
         uid = f"{certificate.id}:{subject.id}:{year}:{qtype}:{q_index}"
+        if uid in used_uids:
+            q_index = seq_by_type[(year, qtype)]
+            uid = f"{certificate.id}:{subject.id}:{year}:{qtype}:{q_index}"
+            if uid in used_uids:
+                # 极端情况（序号也已占用）：用内容指纹兜底，绝不覆盖已有题目
+                uid = f"{uid}:{_sha(content)[:8]}"
+        used_uids.add(uid)
+
         conn.execute(
             "INSERT INTO questions(uid, certificate_id, subject_id, year, qtype, q_index, "
             "content, options_json, answer, analysis, source) "
@@ -334,7 +378,7 @@ def build_questions(conn, certificate: Certificate, subject: Subject) -> int:
                 year,
                 qtype,
                 q_index,
-                (q.get("content") or "").strip(),
+                content,
                 json.dumps(q.get("options") or [], ensure_ascii=False),
                 (q.get("answer") or "").strip(),
                 (q.get("analysis") or "").strip(),
@@ -383,6 +427,84 @@ def _build_query(q) -> str:
     return " ".join(p for p in parts if p)[:700]
 
 
+# 案例题的子问题标记：「【问题2】」「【问题 3】」
+_CASE_Q_RE = re.compile(r"【\s*问题\s*(\d+)\s*】")
+# 案例题答案的分点标记：「(1)」「（2）」「①」——答案按点罗列，需拆开才能对上子问题
+_ANS_POINT_RE = re.compile(r"(?<=[。；;])\s*(?=[（(]\d+[）)]|[①②③④⑤⑥⑦⑧⑨⑩])")
+
+
+def split_case_questions(content: str) -> List[str]:
+    """
+    把案例题按「【问题N】」拆成子问题。
+
+    案例题一道大题含 3~5 个子问题，整题做一个 BM25 查询会把多个考点
+    揉成一个长 query，命中结果偏向其中某一问。拆开后逐问检索、
+    再合并候选，才能让不同子问题各自落到对应段落。
+    """
+    content = (content or "").strip()
+    if not content:
+        return []
+    marks = list(_CASE_Q_RE.finditer(content))
+    if not marks:
+        return [content]
+
+    parts: List[str] = []
+    head = content[: marks[0].start()].strip()
+    if head:
+        parts.append(head)
+    for i, m in enumerate(marks):
+        end = marks[i + 1].start() if i + 1 < len(marks) else len(content)
+        body = content[m.end() : end].strip()
+        if body:
+            parts.append(body)
+    return parts
+
+
+def answer_sentences(answer: str, min_len: int = 10) -> List[str]:
+    """
+    把答案切成可用于「原文命中」判定的句子片段。
+
+    案例题答案动辄数百字，整串 `ans_text in text` 永远不成立；
+    切成分点短句后，只要有一句出现在段落里，就说明该段是答案出处。
+    """
+    ans = (answer or "").strip()
+    if not ans:
+        return []
+    chunks = [c.strip() for c in _ANS_POINT_RE.split(ans) if c and c.strip()]
+    out: List[str] = []
+    for chunk in chunks:
+        for sent in re.split(r"[。；;！？\n]", chunk):
+            s = sent.strip(" 　(（)）0123456789.、")
+            if len(s) >= min_len:
+                out.append(s)
+    return out[:12]
+
+
+def _build_queries(q) -> List[str]:
+    """按题型产出检索查询：案例题逐子问题各一条，其余题型一条。"""
+    qtype = q["qtype"] or ""
+    if "案例" not in qtype:
+        single = _build_query(q)
+        return [single] if single.strip() else []
+
+    subs = split_case_questions(q["content"] or "")
+    if len(subs) <= 1:
+        single = _build_query(q)
+        return [single] if single.strip() else []
+
+    # 子问题与答案分点大致一一对应：按数量对齐，能对上就带上对应答案片段，
+    # 对不齐时退化为不带答案（只靠子问题文本检索），避免张冠李戴。
+    points = answer_sentences(q["answer"] or "", min_len=6)
+    aligned = len(points) >= len(subs)
+    queries: List[str] = []
+    for i, sub in enumerate(subs):
+        parts = [sub]
+        if aligned:
+            parts.append(points[i])
+        queries.append(" ".join(parts)[:700])
+    return [x for x in queries if x.strip()]
+
+
 def _rerank(
     hits: List[Tuple[str, float]],
     q,
@@ -400,6 +522,10 @@ def _rerank(
         opts = []
     ans = (q["answer"] or "").upper()
     ans_text = "".join(o.get("text", "") for o in opts if o.get("label", "") in ans)
+    # 案例题没有选项，答案是一整段文字：切成短句后逐句判断是否出现在段落中
+    snippets = [ans_text] if len(ans_text) >= 4 else []
+    snippets.extend(answer_sentences(q["answer"] or ""))
+    snippets = [s for s in snippets if len(s) >= 4]
     stem = q["content"] or ""
 
     out: List[Tuple[int, float, str]] = []
@@ -426,11 +552,26 @@ def _rerank(
             and not re.search(r"[。！？]", text)
             and not re.search(r"\d", text)
         )
-        if caption or short_heading:
-            s *= 0.4 if caption else 0.45
-            match = "caption_downweighted" if caption else "heading_downweighted"
+        # 课后习题段："混凝土基础验收时,主要检查哪些内容要符合设计要求?
+        # 如果对混凝土基础强度有怀疑时,应如何进行复测?"
+        # 这类段是教材自带的练习题，不是知识正文；被命中会污染"命中真题"证据。
+        exercise = (
+            len(text) < 160
+            and text.rstrip().endswith(("？", "?"))
+            and "。" not in text
+        )
+        if caption or short_heading or exercise:
+            if caption:
+                s *= 0.4
+                match = "caption_downweighted"
+            elif exercise:
+                s *= 0.3
+                match = "exercise_downweighted"
+            else:
+                s *= 0.45
+                match = "heading_downweighted"
 
-        if ans_text and len(ans_text) >= 4 and ans_text in text:
+        if any(sn in text for sn in snippets):
             s *= 1.6
             match = "answer"
         elif p["section"] and len(p["section"]) >= 4 and p["section"] in stem:
@@ -472,7 +613,7 @@ def attribute_questions(
     bm.finalize()
 
     questions = conn.execute(
-        "SELECT id, content, options_json, answer, analysis FROM questions "
+        "SELECT id, content, options_json, answer, analysis, qtype FROM questions "
         "WHERE certificate_id=? AND subject_id=? ORDER BY year, q_index",
         (certificate.id, subject.id),
     ).fetchall()
@@ -486,13 +627,34 @@ def attribute_questions(
     mapped = 0
     unmapped = 0
     for q in questions:
-        query = _build_query(q)
-        if not query.strip():
+        queries = _build_queries(q)
+        if not queries:
             unmapped += 1
             continue
-        hits = bm.search(query, top_k=candidates)
+
+        # 案例题一道大题含多个子问题、跨多个章节，只留 3 段会丢信息，
+        # 因此按子问题数量放大保留条数（上限 8）。
+        is_case = "案例" in (q["qtype"] or "")
+        keep = min(8, max(top_k, len(queries) * 2)) if is_case else top_k
+
+        # 多查询分别检索，同一段落取最高分（不同子问题可能命中同一段，
+        # 取 max 而非累加，避免"被多问提及"的段被人为抬高）
+        merged: Dict[int, float] = {}
+        for query in queries:
+            for pid_str, score in bm.search(query, top_k=candidates):
+                try:
+                    pid = int(pid_str)
+                except (TypeError, ValueError):
+                    continue
+                if score > merged.get(pid, float("-inf")):
+                    merged[pid] = float(score)
+        if not merged:
+            unmapped += 1
+            continue
+
+        hits = [(str(pid), s) for pid, s in merged.items()]
         ranked = _rerank(hits, q, para_by_id)
-        picked = [(pid, s, m) for pid, s, m in ranked[:top_k] if s > min_score]
+        picked = [(pid, s, m) for pid, s, m in ranked[:keep] if s > min_score]
         if not picked:
             unmapped += 1
             continue

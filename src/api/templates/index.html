@@ -223,15 +223,25 @@
   <section id="tab-predict">
     <div class="card">
       <h3>次年考点预测（教材范围内推理）</h3>
-      <p class="muted">先统计真题的「年份 × 章节」分布，再检索教材原文作为证据，要求模型只依据证据作答。</p>
+      <p class="muted" id="predHint">段落级：统计真题的「年份 × 段落」分布，定位到教材具体自然段，附原文与历年命中真题。</p>
       <div class="row">
         <div><label>目标年份（留空=最新真题年+1）</label><input type="number" id="predYear" placeholder="如 2026"></div>
+        <div><label>预测粒度</label>
+          <select id="predGranularity">
+            <option value="paragraph">段落级（精确到教材自然段）</option>
+            <option value="chapter">章节级（快速概览）</option>
+          </select>
+        </div>
         <div><label>模式</label>
           <select id="predLlm">
             <option value="true">大模型 + 统计</option>
             <option value="false">仅统计基线（零费用）</option>
           </select>
         </div>
+      </div>
+      <div class="row" id="predParaOpts">
+        <div><label>候选段落数</label><input type="number" id="predTopN" value="18" min="5" max="50"></div>
+        <div><label>热度统计窗口（年）</label><input type="number" id="predWindow" value="3" min="1" max="10"></div>
       </div>
       <div style="margin-top:12px"><button class="primary" id="predBtn">开始预测</button></div>
       <div class="status-line"><span class="spinner" id="predSpin"></span><span id="predStatus" class="muted"></span></div>
@@ -721,33 +731,101 @@ $('retBtn').onclick = async () => {
 };
 
 /* ---------------- 预测 ---------------- */
+$('predGranularity').onchange = () => {
+  const para = $('predGranularity').value === 'paragraph';
+  $('predParaOpts').style.display = para ? '' : 'none';
+  $('predHint').textContent = para
+    ? '段落级：统计真题的「年份 × 段落」分布，定位到教材具体自然段，附原文与历年命中真题。'
+    : '章节级：先统计真题的「年份 × 章节」分布，再检索教材原文作为证据，要求模型只依据证据作答。';
+};
+
+function probColor(p) {
+  return p === '高' ? 'var(--err)' : p === '中' ? 'var(--warn)' : 'var(--muted)';
+}
+
+function renderParagraphPredictions(r) {
+  const items = (r.predictions || []).map(p => {
+    const types = p.type_counts || {};
+    const typeTxt = Object.keys(types).map(k => `${k}${types[k]}`).join('、');
+    const kps = (p.knowledge_points || []).map(k => `<li>${escapeHtml(k)}</li>`).join('');
+    const hits = (p.hit_questions || []).map(q =>
+      `<li><span class="muted">${q.year || ''}年${escapeHtml(q.type || '')}第${q.index}题</span>
+        ${escapeHtml(q.content || '')}${q.answer ? `<span class="muted">（答案 ${escapeHtml(q.answer)}）</span>` : ''}</li>`
+    ).join('');
+    const heat = p.weighted_recent ?? p.recent_questions ?? 0;
+    return `<div class="card" style="margin-top:10px;border-left:4px solid ${probColor(p.probability)}">
+      <div style="display:flex;justify-content:space-between;gap:10px;align-items:flex-start">
+        <div style="font-weight:600">${p.rank}. ${escapeHtml(p.topic || '')}</div>
+        <div class="badge" style="white-space:nowrap">${escapeHtml(p.probability || '')}｜置信 ${((p.confidence_score || 0) * 100).toFixed(0)}%</div>
+      </div>
+      <div class="muted" style="margin-top:4px">📍 ${escapeHtml(p.para_ref || '')}</div>
+      <pre style="margin-top:8px;max-height:180px;overflow:auto">${escapeHtml(p.quote || '')}</pre>
+      ${p.answer_hint ? `<div style="margin-top:6px"><b>参考答案要点</b>
+        <div class="muted" style="margin-top:2px">${escapeHtml(p.answer_hint)}</div></div>` : ''}
+      ${kps ? `<div style="margin-top:8px"><b>可考要点</b><ul style="margin:4px 0 0 18px">${kps}</ul></div>` : ''}
+      ${hits ? `<details style="margin-top:8px"><summary class="muted">历年命中真题（${(p.hit_questions || []).length} 题${typeTxt ? '｜' + typeTxt : ''}｜加权热度 ${heat}）</summary>
+        <ul style="margin:6px 0 0 18px">${hits}</ul></details>` : ''}
+    </div>`;
+  }).join('');
+
+  const hotspots = (r.section_hotspots || []).slice(0, 8).map(s =>
+    `<span class="badge" style="margin:2px 4px 2px 0">${escapeHtml(s.breadcrumb)}（加权 ${s.weighted_recent ?? s.recent}）</span>`
+  ).join('');
+
+  return `<div class="card" style="margin-top:12px">
+    <h3>${r.target_year} 年段落级考点预测
+      <span class="muted" style="font-weight:400">（${escapeHtml(r.generated_by)}，基于 ${(r.based_on_years || []).join('、')} 年真题）</span></h3>
+    <div class="muted">教材 ${(r.scope_summary || {}).paragraphs ?? '-'} 段｜
+      真题 ${(r.scope_summary || {}).questions ?? '-'} 道（已归因 ${(r.scope_summary || {}).mapped ?? '-'} 道）</div>
+    ${hotspots ? `<div style="margin-top:8px"><b>高频命题小节</b><div style="margin-top:4px">${hotspots}</div></div>` : ''}
+    ${r.llm_error ? `<div class="err">⚠️ ${escapeHtml(r.llm_error)}</div>` : ''}
+    ${items || '<p class="muted">（无预测结果）</p>'}
+    ${r.study_tips ? `<h3 style="margin-top:16px">备考建议</h3><pre>${escapeHtml(r.study_tips)}</pre>` : ''}
+  </div>`;
+}
+
+async function runParagraphPredict() {
+  const year = $('predYear').value ? +$('predYear').value : null;
+  const r = await api('/api/predict/paragraph', { body: {
+    ...sel(), target_year: year, use_llm: $('predLlm').value === 'true',
+    top_n: +$('predTopN').value, window: +$('predWindow').value,
+  }});
+  $('predResult').innerHTML = renderParagraphPredictions(r);
+}
+
 $('predBtn').onclick = async () => {
-  setStatus('predSpin', 'predStatus', '统计真题并检索教材证据…（较慢）', true);
+  const para = $('predGranularity').value === 'paragraph';
+  setStatus('predSpin', 'predStatus',
+    para ? '统计段落热度并定位教材原文…（较慢）' : '统计真题并检索教材证据…（较慢）', true);
   $('predResult').innerHTML = '';
   const year = $('predYear').value ? +$('predYear').value : null;
   try {
-    const r = await api('/api/predict', { body: {
-      ...sel(), target_year: year, use_llm: $('predLlm').value === 'true'
-    }});
-    const warn = (r.data_warnings || []).map(w => `<div class="err">⚠️ ${escapeHtml(w)}</div>`).join('');
-    const rows = r.predictions.map((p, i) => `
-      <tr>
-        <td>${i + 1}</td>
-        <td><b>${escapeHtml(p.topic || p.chapter || '')}</b>
-            ${p.evidence_quote ? `<details><summary>教材依据</summary>
-              <pre>${escapeHtml(p.evidence_quote)}</pre></details>` : ''}
-            ${p.reason ? `<div class="muted" style="margin-top:4px">${escapeHtml(p.reason)}</div>` : ''}</td>
-        <td>${escapeHtml(p.chapter || '')}</td>
-        <td>${escapeHtml(p.probability || '')}</td>
-      </tr>`).join('');
-    $('predResult').innerHTML = `<div class="card" style="margin-top:12px">
-      <h3>${r.target_year} 年预测
-        <span class="muted" style="font-weight:400">（${escapeHtml(r.generated_by)}，基于 ${r.based_on_years.join('、')} 年真题）</span></h3>
-      ${warn}
-      <table><thead><tr><th>#</th><th>考点与依据</th><th>所属章节</th><th>概率</th></tr></thead>
-      <tbody>${rows}</tbody></table>
-      ${r.study_tips ? `<h3 style="margin-top:16px">备考建议</h3><pre>${escapeHtml(r.study_tips)}</pre>` : ''}
-    </div>`;
+    if (para) {
+      await runParagraphPredict();
+    } else {
+      const r = await api('/api/predict', { body: {
+        ...sel(), target_year: year, use_llm: $('predLlm').value === 'true'
+      }});
+      const warn = (r.data_warnings || []).map(w => `<div class="err">⚠️ ${escapeHtml(w)}</div>`).join('');
+      const rows = r.predictions.map((p, i) => `
+        <tr>
+          <td>${i + 1}</td>
+          <td><b>${escapeHtml(p.topic || p.chapter || '')}</b>
+              ${p.evidence_quote ? `<details><summary>教材依据</summary>
+                <pre>${escapeHtml(p.evidence_quote)}</pre></details>` : ''}
+              ${p.reason ? `<div class="muted" style="margin-top:4px">${escapeHtml(p.reason)}</div>` : ''}</td>
+          <td>${escapeHtml(p.chapter || '')}</td>
+          <td>${escapeHtml(p.probability || '')}</td>
+        </tr>`).join('');
+      $('predResult').innerHTML = `<div class="card" style="margin-top:12px">
+        <h3>${r.target_year} 年预测
+          <span class="muted" style="font-weight:400">（${escapeHtml(r.generated_by)}，基于 ${r.based_on_years.join('、')} 年真题）</span></h3>
+        ${warn}
+        <table><thead><tr><th>#</th><th>考点与依据</th><th>所属章节</th><th>概率</th></tr></thead>
+        <tbody>${rows}</tbody></table>
+        ${r.study_tips ? `<h3 style="margin-top:16px">备考建议</h3><pre>${escapeHtml(r.study_tips)}</pre>` : ''}
+      </div>`;
+    }
     setStatus('predSpin', 'predStatus', '完成', false);
   } catch (e) {
     setStatus('predSpin', 'predStatus', '', false);

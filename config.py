@@ -95,6 +95,19 @@ class Config:
     # 题库数据库（教材段落 + 真题 + 归因），单库多证书共存
     DATABASE_PATH = str(_data_path / "exam_agent.db")
 
+    # ========== 段落热度题型权重 ==========
+    # 一次案例题的分量远大于一道单选：案例题往往是综合应用，
+    # 若按命中次数同权统计，单选题会淹没真正的大分值考点。
+    # 格式 "题型:权重"，可用环境变量 QTYPE_WEIGHTS 覆盖。
+    QTYPE_WEIGHTS = {
+        "单选题": 1.0,
+        "多选题": 1.5,
+        "判断题": 1.0,
+        "案例题": 2.0,
+        "案例分析题": 2.0,
+        "实务操作题": 2.0,
+    }
+
     # 输出路径
     PREDICTION_DIR = str(_data_path / "processed" / "predictions")
     PLAN_DIR = str(_data_path / "processed" / "plans")

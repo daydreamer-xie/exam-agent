@@ -110,6 +110,53 @@ def extract_key_facts(text: str, limit: int = 4) -> List[str]:
     return facts
 
 
+def _looks_like_question(text: str) -> bool:
+    """
+    判断一段文字是否只是「提问」（教材例题/课后题的题干形态）。
+
+    不能只看是否以问号结尾：教材例题常写成
+    "……是否需要进行专家论证?说明理由。"（末尾是句号），
+    所以按"含问号 + 陈述句不超过 1 句"判定。
+    """
+    t = (text or "").strip()
+    if not t or ("？" not in t and "?" not in t):
+        return False
+    if len(t) > 120:
+        return False
+    statements = [
+        s for s in t.split("。")
+        if s.strip() and not s.strip().endswith(("？", "?"))
+    ]
+    return len(statements) <= 1
+
+
+def pick_topic(text: str, facts: List[str], max_len: int = 56) -> str:
+    """
+    为统计基线挑一个"像考点"的标题。
+
+    直接取段首句有两个坑：
+      - 段首可能是"①建筑机电设备吊装。"这种碎片，读起来不像考点；
+      - 也可能是案例题的疑问句（"是否需要专家论证?说明理由。"），
+        那是题目不是知识点。
+    优先级：含数字的事实句 > 陈述句 > 段首兜底。
+    """
+    for f in facts:
+        s = f.strip()
+        if 12 <= len(s) <= max_len:
+            return s
+
+    for sent in re.split(r"(?<=[。；])", text or ""):
+        s = sent.strip()
+        if not (12 <= len(s) <= max_len):
+            continue
+        if s.endswith(("？", "?")):
+            continue
+        return s
+
+    head = re.split(r"(?<=[。；])", text or "")[0].strip()
+    return (head or text or "")[:40]
+
+
 class ParagraphPredictor:
     """段落级考点预测 Agent"""
 
@@ -150,8 +197,8 @@ class ParagraphPredictor:
             ordered = sorted(
                 sec["paragraph_ids"],
                 key=lambda pid: (
-                    -by_id[pid]["recent"],
-                    -by_id[pid]["total"],
+                    -by_id[pid].get("weighted_recent", by_id[pid]["recent"]),
+                    -by_id[pid].get("weighted_total", by_id[pid]["total"]),
                     by_id[pid]["seq"],
                 ),
             )
@@ -161,7 +208,13 @@ class ParagraphPredictor:
                 seen.add(pid)
                 picked.append(by_id[pid])
 
-        picked.sort(key=lambda x: (-x["recent"], -x["total"], x["seq"]))
+        picked.sort(
+            key=lambda x: (
+                -x.get("weighted_recent", x["recent"]),
+                -x.get("weighted_total", x["total"]),
+                x["seq"],
+            )
+        )
         return picked[:limit], rollup
 
     def _enrich(
@@ -183,9 +236,46 @@ class ParagraphPredictor:
                 for q in hit_qs
             ]
             item["quote"] = extract_quote(item["text"], hit_qs)
-            item["key_facts"] = extract_key_facts(item["text"])
+            # 教材例题常把"问题"单独成段、答案放在下一段。
+            # 只给问句等于只给了题目，考生拿不到可背的结论，
+            # 因此问句段自动续接下一段正文（最多续 2 段）。
+            if _looks_like_question(item["quote"]):
+                ctx = repo.paragraph_context(conn, item["paragraph_id"], before=0, after=2)
+                extra: List[str] = []
+                for nxt in ctx.get("after", []):
+                    t = (nxt.get("text") or "").strip()
+                    if not t:
+                        continue
+                    # 跳过章节导航行（"第7章机电工程企业资质与施工组织"），
+                    # 它不是答案，拼进去只会污染引用
+                    if len(t) < 12 or re.match(r"^第\s*\d+\s*章", t):
+                        continue
+                    # 下一段还是问句 → 这是"连续例题"，答案不在后面，
+                    # 继续拼只会得到一串问题，对考生毫无价值，直接停止。
+                    if _looks_like_question(t):
+                        break
+                    extra.append(t)
+                    break
+                if extra:
+                    item["quote"] = (item["quote"] + " " + " ".join(extra))[:360]
+                    item["quote_extended"] = True
+            # 仍只有问句（教材例题把答案放在别处，或后面紧跟章节导航）：
+            # 用该段命中真题的参考答案补一条"要点"，让考生知道该答什么。
+            # 单独放 answer_hint 而不混进 quote，保证「原文引用」可溯源。
+            if _looks_like_question(item["quote"]) and not item.get("quote_extended"):
+                for q in hit_qs:
+                    a = (q.get("answer") or "").strip()
+                    if len(a) >= 10:
+                        item["answer_hint"] = a[:240]
+                        break
+            item["key_facts"] = extract_key_facts(item["quote"] or item["text"])
             sec_no = int(item.get("sec_seq") or 0) + 1
             item["para_ref"] = f"{item['breadcrumb']}｜第{sec_no}段"
+            # 题型构成：让用户看到"这段是出过案例题还是只有单选"，
+            # 加权热度的来源必须可解释，否则排序会显得凭空。
+            item["type_counts"] = dict(item.get("type_counts") or {})
+            item["weighted_recent"] = item.get("weighted_recent", float(item["recent"]))
+            item["weighted_total"] = item.get("weighted_total", float(item["total"]))
         return picked
 
     # ------------------------------------------------------------------
@@ -208,8 +298,12 @@ class ParagraphPredictor:
                 elif last < prev_avg:
                     trend, bonus = "下降", -0.4
 
-            score = item["recent"] * 2.0 + item["total"] * 0.5 + bonus
-            first_sent = re.split(r"(?<=[。；])", item["quote"] or item["text"])[0]
+            # 打分用题型加权热度：案例题一次命中抵两道单选，
+            # 否则"只出过单选的高频段"会盖住"出过案例题的核心段"。
+            w_recent = float(item.get("weighted_recent", item["recent"]))
+            w_total = float(item.get("weighted_total", item["total"]))
+            score = w_recent * 2.0 + w_total * 0.5 + bonus
+            facts = item["key_facts"][:3]
             scored.append(
                 (
                     score,
@@ -221,15 +315,20 @@ class ParagraphPredictor:
                         "paragraph_id": item["paragraph_id"],
                         "para_ref": item["para_ref"],
                         "quote": item["quote"],
-                        "topic": (first_sent or item["text"])[:40].strip(),
-                        "knowledge_points": item["key_facts"][:3],
+                        "answer_hint": item.get("answer_hint", ""),
+                        "topic": pick_topic(item["quote"] or item["text"], facts),
+                        "knowledge_points": facts,
                         "hit_questions": item["hit_questions"],
                         "recent_questions": item["recent"],
                         "total_questions": item["total"],
+                        "weighted_recent": round(w_recent, 2),
+                        "weighted_total": round(w_total, 2),
+                        "type_counts": item.get("type_counts") or {},
                         "yearly": yearly,
                         "trend": trend,
                         "reason": (
-                            f"该段近三年命中 {item['recent']} 次、累计 {item['total']} 次，"
+                            f"该段近三年命中 {item['recent']} 次（加权 {w_recent:.1f}）、"
+                            f"累计 {item['total']} 次（加权 {w_total:.1f}），"
                             f"趋势{trend}；统计基线未使用大模型推理。"
                         ),
                     },
@@ -242,7 +341,12 @@ class ParagraphPredictor:
             item["rank"] = rank
             item["probability"] = "高" if rank <= 5 else ("中" if rank <= 10 else "低")
             item["confidence_score"] = round(
-                min(0.92, 0.30 + 0.12 * item["recent_questions"] + 0.04 * item["total_questions"]),
+                min(
+                    0.92,
+                    0.30
+                    + 0.10 * item["weighted_recent"]
+                    + 0.03 * item["weighted_total"],
+                ),
                 4,
             )
             item["generated_by"] = "statistics"
@@ -257,9 +361,13 @@ class ParagraphPredictor:
         for item in picked:
             yearly = item.get("yearly") or {}
             year_txt = "，".join(f"{y}年{n}次" for y, n in sorted(yearly.items())) or "无"
+            types = item.get("type_counts") or {}
+            type_txt = "、".join(f"{k}{v}题" for k, v in types.items() if k) or "未知"
             lines.append(
                 f"◆ {item['ref']}｜{item['breadcrumb'] or item['chapter']}"
                 f"｜近三年命中 {item['recent']} 次（{year_txt}）"
+                f"｜题型构成：{type_txt}"
+                f"｜加权热度 {item.get('weighted_recent', item['recent']):.1f}"
             )
             lines.append(f"【教材原文】{item['quote']}")
             if item["hit_questions"]:
@@ -426,6 +534,8 @@ class ParagraphPredictor:
                     "breadcrumb": r["breadcrumb"],
                     "recent": r["recent"],
                     "total": r["total"],
+                    "weighted_recent": r.get("weighted_recent", float(r["recent"])),
+                    "weighted_total": r.get("weighted_total", float(r["total"])),
                     "paragraph_count": r["paragraph_count"],
                 }
                 for r in rollup[:10]
@@ -490,13 +600,21 @@ class ParagraphPredictor:
             print(f"\n[{p['rank']}] {p['probability']}｜{p.get('topic', '')}")
             print(f"    定位：{p.get('para_ref', '')}")
             print(f"    原文：{p.get('quote', '')[:150]}")
+            if p.get("answer_hint"):
+                print(f"    要点：{p['answer_hint'][:120]}")
             kps = p.get("knowledge_points") or []
             if kps:
                 print("    可考要点：" + "；".join(k[:40] for k in kps[:3]))
             hits = p.get("hit_questions") or []
             if hits:
                 years = sorted({str(h["year"]) for h in hits if h.get("year")})
-                print(f"    历年命中：{len(hits)} 题（{','.join(years)}）")
+                types = p.get("type_counts") or {}
+                type_txt = "、".join(f"{k}{v}" for k, v in types.items() if k)
+                print(
+                    f"    历年命中：{len(hits)} 题（{','.join(years)}）"
+                    + (f"｜题型：{type_txt}" if type_txt else "")
+                    + f"｜加权热度 {p.get('weighted_recent', 0):.1f}"
+                )
 
 
 if __name__ == "__main__":  # pragma: no cover
