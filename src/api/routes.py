@@ -528,3 +528,124 @@ def build(
             for st in results
         ]
     }
+
+
+# ----------------------------------------------------------------------
+# LangGraph 编排层（/api/graph/*）
+# ----------------------------------------------------------------------
+@router.post("/graph/study", response_model=S.GraphStudyResponse, tags=["LangGraph"])
+def graph_study(req: S.GraphStudyRequest) -> S.GraphStudyResponse:
+    """
+    学习闭环图：预测 → 测评 → 计划。
+
+    与 /api/predict + /api/evaluate + /api/plan 串行调用的区别：
+      - 一次请求内共享同一份状态，测评结果直接进入计划的时间分配；
+      - 预测缺段落库时自动降级章节级（图上显式分支）；
+      - 计划产出后经过质量门禁（小时守恒等），不达标自动重试一次；
+      - 每个节点耗时与执行轨迹随响应返回，thread_id 可查检查点与历史。
+    """
+    if req.use_llm and not container.llm_ready():
+        raise HTTPException(
+            status_code=503,
+            detail="未配置大模型 API Key。可设 use_llm=false 只走统计基线与时间分配。",
+        )
+
+    from src.graph import get_runner
+
+    result = get_runner().run_study(
+        req.certificate,
+        req.subject,
+        target_year=req.target_year,
+        use_llm=req.use_llm,
+        user_profile={
+            "daily_hours": req.daily_hours,
+            "days_to_exam": req.days_to_exam,
+        },
+        auto_evaluate=req.auto_evaluate,
+        run_review=req.run_review,
+        thread_id=req.thread_id,
+    )
+    if result.get("status") == "failed":
+        code = 409 if result.get("certificate_id") else 400
+        raise HTTPException(
+            status_code=code, detail=result.get("error") or "学习闭环执行失败"
+        )
+    return S.GraphStudyResponse(
+        status=result["status"],
+        thread_id=result["thread_id"],
+        certificate=result.get("certificate"),
+        subject=result.get("subject"),
+        target_year=result.get("target_year"),
+        predictions=result.get("predictions") or {},
+        evaluation=result.get("evaluation") or {},
+        plan=result.get("plan") or {},
+        quality=result.get("quality") or {},
+        notes=result.get("notes") or {},
+        stages=result.get("stages") or {},
+        trace=result.get("trace") or [],
+        generated_by=result.get("generated_by", "langgraph"),
+    )
+
+
+@router.post("/graph/qa", response_model=S.GraphQAResponse, tags=["LangGraph"])
+def graph_qa(req: S.GraphQARequest) -> S.GraphQAResponse:
+    """
+    问答图（Corrective RAG）：检索 → 相关性判定 →（改写 → 再检索）→ 生成 → 校验。
+
+    相关性不达标且无法改写时，返回 grounded=false 的明确说明，
+    而不是把弱相关片段当作依据硬答。
+    """
+    if req.use_llm and not container.llm_ready():
+        raise HTTPException(
+            status_code=503,
+            detail="未配置大模型 API Key。可设 use_llm=false 只返回检索证据摘要。",
+        )
+
+    from src.graph import get_runner
+
+    result = get_runner().run_qa(
+        req.certificate,
+        req.subject,
+        req.question,
+        top_k=req.top_k,
+        use_llm=req.use_llm,
+        enable_vector=req.vector,
+        chapter=req.chapter,
+    )
+    if result.get("status") == "failed":
+        code = 409 if result.get("certificate_id") else 400
+        raise HTTPException(
+            status_code=code, detail=result.get("error") or "问答执行失败"
+        )
+    return S.GraphQAResponse(
+        status=result["status"],
+        thread_id=result["thread_id"],
+        question=result.get("question", req.question),
+        answer=result.get("answer", ""),
+        grounded=bool(result.get("grounded")),
+        generated_by=result.get("generated_by", ""),
+        citations=[S.Citation(**c) for c in result.get("citations", [])],
+        visual_note=result.get("visual_note", ""),
+        relevance=result.get("relevance") or {},
+        verification=result.get("verification") or {},
+        trace=result.get("trace") or [],
+        usage=result.get("usage") or {},
+    )
+
+
+@router.get("/graph/runs/{thread_id}", tags=["LangGraph"])
+def graph_run(
+    thread_id: str,
+    kind: str = Query("study", pattern="^(study|qa)$"),
+) -> Dict[str, Any]:
+    """查询某线程的检查点状态、待处理中断与执行历史（审计/排障用）"""
+    from src.graph import get_runner
+
+    runner = get_runner()
+    state = runner.get_state(thread_id, kind=kind)
+    if state is None:
+        raise HTTPException(status_code=404, detail=f"未找到线程 {thread_id} 的检查点")
+    return {
+        **state,
+        "history": runner.history(thread_id, kind=kind, limit=20),
+    }

@@ -23,6 +23,11 @@ sentence-transformers==6.0.1  # 本地中文/多语 embedding，首次使用下�
 # 未安装时会自动退化为「中文 bigram/trigram」分词，功能不受影响、精度略降。
 jieba==0.42.1
 
+# ---------- 必需：LangGraph 编排层 ----------
+# 学习闭环 / 问答的状态图、条件边、检查点与人工介入（interrupt/resume）
+langgraph==1.2.11
+langgraph-checkpoint-sqlite==3.2.0   # 跨进程检查点；未安装时自动退回内存检查点
+
 # ---------- 可选：Web 层（FastAPI） ----------
 # 不装也能用 CLI 全功能；装了才有 `python -m src.api.app` 与 /docs。
 fastapi==0.143.0

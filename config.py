@@ -108,6 +108,13 @@ class Config:
         "实务操作题": 2.0,
     }
 
+    # ========== LangGraph 编排层 ==========
+    # 检查点（断点续跑/人工介入恢复）与运行记录（审计追溯）的落盘位置。
+    # 统一放在 DATA_DIR 下，跟随 EXAM_AGENT_DATA 覆盖。
+    GRAPH_DIR = str(_data_path / "graph")
+    GRAPH_CHECKPOINT_PATH = str(_data_path / "graph" / "checkpoints.sqlite")
+    GRAPH_RUN_DIR = str(_data_path / "graph" / "runs")
+
     # 输出路径
     PREDICTION_DIR = str(_data_path / "processed" / "predictions")
     PLAN_DIR = str(_data_path / "processed" / "plans")

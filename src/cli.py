@@ -37,6 +37,12 @@
     # 10. 启动 Web API 服务
     python -m src.cli serve --host 127.0.0.1 --port 8000
 
+    # 11. LangGraph 编排层（状态图 / 检查点 / 人工介入）
+    python -m src.cli graph --cert 一建 --subject 管理 --mode study --no-llm
+    python -m src.cli graph --cert 一建 --subject 管理 --mode study --interactive
+    python -m src.cli graph --cert 一建 --subject 管理 --mode qa -q "网络计划的关键线路如何确定？"
+    python -m src.cli graph --mode state --thread-id <thread_id>
+
 所有命令都支持 --cert/--subject 接受 id、全称或简称（如 yijian / 一建 / 一级建造师）。
 """
 
@@ -489,6 +495,165 @@ def cmd_full(args) -> int:
     return cmd_plan(args)
 
 
+def cmd_graph(args) -> int:
+    """
+    LangGraph 编排层入口：
+      - study：学习闭环图（预测 → 测评 → 计划），支持 --interactive 人工作答
+      - qa：问答图（检索 → 相关性判定 → 改写/生成 → 校验）
+      - state / history：按 thread_id 查看检查点状态与执行历史
+    """
+    from src.graph import ExamGraphRunner
+
+    mode = getattr(args, "graph_mode", "study") or "study"
+    runner = ExamGraphRunner(
+        checkpointer=getattr(args, "checkpointer", "auto") or "auto"
+    )
+
+    if mode in ("state", "history"):
+        tid = args.thread_id
+        if not tid:
+            print("❌ state/history 模式需要 --thread-id")
+            return 2
+        kind = getattr(args, "kind", "study") or "study"
+        if mode == "state":
+            state = runner.get_state(tid, kind=kind)
+            if state is None:
+                print(f"❌ 未找到线程 {tid} 的检查点")
+                return 1
+            print(json.dumps(state, ensure_ascii=False, indent=2, default=str))
+        else:
+            print(
+                json.dumps(
+                    runner.history(tid, kind=kind, limit=args.limit),
+                    ensure_ascii=False, indent=2, default=str,
+                )
+            )
+        return 0
+
+    if mode == "qa":
+        if not args.query:
+            print("❌ qa 模式需要 -q/--query")
+            return 2
+        result = runner.run_qa(
+            args.cert,
+            args.subject,
+            args.query,
+            top_k=args.top_k,
+            use_llm=not args.no_llm,
+            enable_vector=args.vector,
+            chapter=args.chapter,
+        )
+        if result.get("status") == "failed":
+            print(f"❌ {result.get('error')}")
+            return 1
+        print("\n" + "=" * 74)
+        print(f"❓ {result['question']}")
+        print("=" * 74)
+        print(result["answer"])
+        rel = result.get("relevance") or {}
+        print(
+            f"\n证据相关性：{rel.get('score', 0):.0%}"
+            f"（{'达标' if rel.get('passed') else '不达标'}）"
+        )
+        if result.get("citations"):
+            print("\n📎 引用出处：")
+            for c in result["citations"]:
+                print(
+                    f"   [{c['index']}]（{c['type']}）"
+                    f"{c.get('breadcrumb') or c.get('chapter')}　相关度 {c['score']:.4f}"
+                )
+        trace_txt = " → ".join(f"{t['node']}:{t['status']}" for t in result.get("trace", []))
+        print(f"\n生成方式：{result.get('generated_by')}｜轨迹：{trace_txt}")
+        print(f"线程：{result['thread_id']}")
+        return 0
+
+    # ---- study：学习闭环 ----
+    result = runner.run_study(
+        args.cert,
+        args.subject,
+        target_year=args.target_year,
+        use_llm=not args.no_llm,
+        user_profile={"daily_hours": args.daily_hours, "days_to_exam": args.days},
+        auto_evaluate=True,
+        run_review=args.run_review,
+        interactive=args.interactive,
+        eval_num=args.num,
+        eval_seed=args.seed,
+        thread_id=args.thread_id,
+    )
+
+    # 人工介入：图在测评节点挂起，收集答案后恢复
+    while result.get("status") == "interrupted":
+        payload = result.get("interrupt") or {}
+        questions = payload.get("questions") or []
+        print(f"\n📝 测评：请作答以下 {len(questions)} 题（输入选项字母，如 A 或 ABC）\n")
+        answers: List[Dict[str, Any]] = []
+        for i, q in enumerate(questions, 1):
+            print(f"{i}. [{q.get('year')}年 {q.get('type')}] {q.get('content', '')}")
+            for o in q.get("options", []):
+                print(f"     {o['label']}. {o['text']}")
+            ua = input("   你的答案: ").strip().upper()
+            answers.append({"question_uid": q["question_uid"], "user_answer": ua})
+        print(f"\n⏯️ 线程 {result['thread_id']} 已挂起，提交答案后恢复执行…")
+        result = runner.resume(result["thread_id"], {"answers": answers})
+
+    if result.get("status") == "failed":
+        print(f"\n❌ {result.get('error')}")
+        trace_txt = " → ".join(
+            f"{t['node']}:{t['status']}" for t in result.get("trace", [])
+        )
+        print(f"   轨迹：{trace_txt}")
+        return 1
+
+    print("\n" + "=" * 74)
+    print(f"🧭 LangGraph 学习闭环完成（thread {result['thread_id']}）")
+    print("=" * 74)
+    pred = result.get("predictions") or {}
+    preds = pred.get("predictions") or []
+    print(
+        f"  考点预测：{len(preds)} 条（粒度 {pred.get('granularity') or '章节级'}，"
+        f"方式 {pred.get('generated_by', '')}）"
+    )
+    ev = result.get("evaluation") or {}
+    if ev:
+        print(
+            f"  水平测评：{ev.get('score')} 分（{ev.get('level')}，"
+            f"作答方式 {ev.get('_answer_mode', '')}）"
+        )
+    else:
+        print("  水平测评：未执行")
+    plan = result.get("plan") or {}
+    print(
+        f"  学习计划：{plan.get('generated_by', '')}｜每日 {plan.get('daily_hours')}h"
+        f"｜{plan.get('days_to_exam')} 天｜共 {plan.get('total_hours')}h"
+    )
+    for ph in (plan.get("plan") or {}).get("phases", []):
+        print(
+            f"    ◆ {ph.get('phase')}（{ph.get('days')} 天 / {ph.get('hours')}h）："
+            f"{ph.get('goal', '')}"
+        )
+    quality = result.get("quality") or {}
+    plan_stage = (result.get("stages") or {}).get("plan") or {}
+    print(
+        f"  质量门禁：{'✅ 通过' if quality.get('ok') else '⚠️ 未通过'}"
+        f"（计划重试 {plan_stage.get('retries', 0)} 次）"
+    )
+    for k, v in (result.get("notes") or {}).items():
+        print(f"  ℹ️ {k}: {str(v)[:120]}")
+    trace_txt = " → ".join(
+        f"{t['node']}:{t['status']}" for t in result.get("trace", [])
+    )
+    print(f"  执行轨迹：{trace_txt}")
+    print(
+        "  节点耗时(ms)："
+        + json.dumps(
+            {k: v.get("ms") for k, v in (result.get("stages") or {}).items()},
+            ensure_ascii=False,
+        )
+    )
+    return 0
+
+
 # ----------------------------------------------------------------------
 # 参数
 # ----------------------------------------------------------------------
@@ -623,6 +788,36 @@ def build_parser() -> argparse.ArgumentParser:
                    choices=["critical", "error", "warning", "info", "debug", "trace"])
     p.set_defaults(func=cmd_serve)
 
+    # graph：LangGraph 编排层
+    p = sub.add_parser("graph", help="LangGraph 编排（学习闭环 / 问答 / 检查点）")
+    _add_common(p)
+    p.add_argument("--mode", dest="graph_mode",
+                   choices=["study", "qa", "state", "history"], default="study",
+                   help="study=学习闭环，qa=教材问答，state/history=按线程查检查点")
+    p.add_argument("-q", "--query", default=None, help="qa 模式的问题")
+    p.add_argument("--no-llm", action="store_true", help="不调用大模型（统计基线/证据摘要）")
+    p.add_argument("--target-year", type=int, default=None, help="预测目标年份")
+    p.add_argument("--daily-hours", type=float, default=2.0, help="每日可用小时")
+    p.add_argument("--days", type=int, default=60, help="距考试天数")
+    p.add_argument("-n", "--num", type=int, default=5, help="测评抽题数量")
+    p.add_argument("--seed", type=int, default=42, help="测评抽题随机种子")
+    p.add_argument("--window", type=int, default=3, help="段落热度窗口（年）")
+    p.add_argument("--top-n", type=int, default=18, help="候选段落数")
+    p.add_argument("--top-k", type=int, default=6, help="qa 检索证据条数")
+    p.add_argument("--vector", action="store_true", help="qa 启用向量检索")
+    p.add_argument("--chapter", default=None, help="qa 限定章节")
+    p.add_argument("--run-review", action="store_true", help="执行真题复核（较慢）")
+    p.add_argument("--interactive", action="store_true",
+                   help="学习闭环在测评节点挂起，等待命令行作答后恢复")
+    p.add_argument("--thread-id", default=None,
+                   help="指定线程 id（检查点/审计；不传自动生成）")
+    p.add_argument("--checkpointer", choices=["auto", "sqlite", "memory"],
+                   default="auto", help="检查点后端（默认 sqlite，缺失依赖时自动退回 memory）")
+    p.add_argument("--kind", choices=["study", "qa"], default="study",
+                   help="state/history 查询的图类型")
+    p.add_argument("--limit", type=int, default=20, help="history 返回条数")
+    p.set_defaults(func=cmd_graph)
+
     return parser
 
 
@@ -641,6 +836,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         # 段落级预测 / 题库数据库
         ("granularity", "paragraph"), ("window", 3), ("top_n", 18),
         ("db_action", "build"), ("top_k", 3), ("no_rebuild", False),
+        # LangGraph 编排层
+        ("graph_mode", "study"), ("run_review", False), ("interactive", False),
+        ("thread_id", None), ("checkpointer", "auto"), ("kind", "study"),
+        ("limit", 20),
     ):
         if not hasattr(args, attr):
             setattr(args, attr, default)

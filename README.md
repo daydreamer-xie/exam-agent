@@ -77,6 +77,16 @@ Copy-Item .env.example .env    # 然后编辑 .env 填入 DEEPSEEK_API_KEY
 
 # 9) 启动 Web 服务（浏览器操作：问答/检索/预测/测评/计划/入库）
 .\.venv\Scripts\python.exe -m src.api.app --port 8000
+
+# 10) LangGraph 编排层（状态图 / 检查点 / 人工介入）
+#     学习闭环（预测→测评→计划），无 LLM 零费用
+.\.venv\Scripts\python.exe -m src.cli graph --cert 一建 --subject 管理 --mode study --no-llm
+#     学习闭环 + 命令行人工答题（interrupt 挂起，提交后 resume）
+.\.venv\Scripts\python.exe -m src.cli graph --cert 一建 --subject 管理 --mode study --interactive
+#     问答图（检索→相关性判定→改写/生成→校验）
+.\.venv\Scripts\python.exe -m src.cli graph --cert 一建 --subject 管理 --mode qa -q "网络计划的关键线路如何确定？" --no-llm
+#     查看某线程的检查点与执行历史
+.\.venv\Scripts\python.exe -m src.cli graph --mode state --thread-id <thread_id>
 ```
 
 ### Web 服务
@@ -137,6 +147,11 @@ GET    /api/users/{id}/progress       逐章进度 + 汇总（完成度/时长/�
 POST   /api/users/{id}/progress       更新某章进度
 POST   /api/users/{id}/progress/from-evaluation  用测评结果更新章节掌握度
 GET    /api/users/{id}/events         学习事件流水（画趋势用）
+
+# LangGraph 编排层
+POST   /api/graph/study               学习闭环图（预测→测评→计划，质量门禁）
+POST   /api/graph/qa                  问答图（相关性判定 + 弱相关拒答）
+GET    /api/graph/runs/{thread_id}    检查点状态 / 中断 / 执行历史
 ```
 
 `certificate` / `subject` 在所有接口中一致接受 id、全称或简称
@@ -163,6 +178,31 @@ event: error  -> {"detail": "..."}
 实现上底层是同步生成器（OpenAI SDK 的流式迭代器是同步的），
 用 `iterate_in_threadpool` 包成异步生成器，既复用同步代码又不阻塞事件循环。
 流式失败会降级为"证据摘要"继续推送，而不是让前端卡住。
+
+### LangGraph 编排层（`src/graph/`）
+
+多 Agent 协作已由 LangGraph 状态图编排，业务 Agent 保留为图节点内的薄封装。
+详见 [docs/LangGraph架构说明.md](docs/LangGraph架构说明.md)。
+
+- **学习闭环图**：`prepare → (review) → predict_paragraph →（降级）predict_chapter
+  → evaluate → plan → verify →（质量不达标回退重试）→ finalize`；
+  支持段落级→章节级自动降级、计划小时守恒校验、`interrupt/resume` 人工答题；
+- **问答图（Corrective RAG）**：`prepare → retrieve → grade →（rewrite → retrieve）
+  → generate → verify → finalize`；用确定性的查询词覆盖率判定证据相关性，
+  弱相关问题明确拒答而非硬答；
+- **检查点与审计**：SQLite 检查点（`data/graph/checkpoints.sqlite`，缺失依赖时
+  自动退回内存），运行摘要落盘 `data/graph/runs/<thread_id>.json`；
+- **接入**：CLI `graph` 子命令、`/api/graph/study`、`/api/graph/qa`、
+  `/api/graph/runs/{thread_id}`；`src/main.py` 已改为委托图执行器。
+
+```
+POST /api/graph/study           学习闭环图（预测→测评→计划，带质量门禁）
+POST /api/graph/qa              问答图（相关性判定 + 弱相关拒答）
+GET  /api/graph/runs/{thread}   检查点状态、待处理中断与执行历史
+```
+
+测试：`tests/test_graph.py`（15 项，覆盖图结构、降级、质量门禁重试、
+interrupt/resume、SQLite 跨实例恢复、问答拒答与 API 端点）。
 
 ### 用户与学习进度
 
@@ -233,8 +273,14 @@ exam_agent/
 │  │  ├─ planner.py          ★ 学习计划（时间分配 + 结构化计划）
 │  │  ├─ reviewer.py         数据复核
 │  │  └─ validator.py        提取质量校验
+│  ├─ graph/                 ★ LangGraph 编排层
+│  │  ├─ state.py            图状态定义 + reducer（StudyState / QAState）
+│  │  ├─ study_graph.py      学习闭环图（降级 / 质量门禁 / interrupt）
+│  │  ├─ qa_graph.py         问答图（相关性判定 / 改写 / 拒答）
+│  │  ├─ checkpoint.py       检查点后端（SQLite/内存）+ 运行记录
+│  │  └─ runner.py           ExamGraphRunner 统一门面
 │  └─ utils/text_cleaner.py  文本归一化（保留中文标点与换行结构）
-├─ tests/                    测试套件（43 项回归测试）
+├─ tests/                    测试套件（58 项回归测试，含 test_graph.py 15 项）
 └─ data/
    ├─ <证书>/<科目>/raw/{textbook,exams}/       原始文档
    └─ <证书>/<科目>/processed/{textbook,exams}/ 分块与结构化结果

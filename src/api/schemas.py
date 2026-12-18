@@ -332,3 +332,67 @@ class ProgressFromEvaluationRequest(BaseModel):
     details: List[Dict[str, Any]] = Field(
         default_factory=list, description="use_saved=false 时直接提供逐题明细"
     )
+
+
+# ----------------------------------------------------------------------
+# LangGraph 编排层（/api/graph/*）
+# ----------------------------------------------------------------------
+class GraphStudyRequest(BaseModel):
+    """学习闭环图请求（预测 → 测评 → 计划）"""
+
+    certificate: str = "一建"
+    subject: str = "管理"
+    target_year: Optional[int] = None
+    use_llm: bool = True
+    daily_hours: float = Field(default=2.0, gt=0, le=16)
+    days_to_exam: int = Field(default=60, ge=1, le=720)
+    auto_evaluate: bool = Field(
+        default=True, description="无作答时是否自动模拟作答跑通测评"
+    )
+    run_review: bool = Field(default=False, description="是否执行真题复核（较慢）")
+    thread_id: Optional[str] = Field(
+        default=None, description="复用已有线程（检查点/审计）；不传则自动生成"
+    )
+
+
+class GraphStudyResponse(BaseModel):
+    status: str = Field(description="completed / failed")
+    thread_id: str
+    certificate: Optional[str] = None
+    subject: Optional[str] = None
+    target_year: Optional[int] = None
+    predictions: Dict[str, Any] = {}
+    evaluation: Dict[str, Any] = {}
+    plan: Dict[str, Any] = {}
+    quality: Dict[str, Any] = {}
+    notes: Dict[str, Any] = {}
+    stages: Dict[str, Any] = {}
+    trace: List[Dict[str, Any]] = []
+    generated_by: str = "langgraph"
+
+
+class GraphQARequest(BaseModel):
+    """问答图请求（检索 → 相关性判定 → 改写/生成 → 校验）"""
+
+    certificate: str = "一建"
+    subject: str = "管理"
+    question: str = Field(min_length=1, max_length=2000)
+    top_k: int = Field(default=6, ge=1, le=20)
+    use_llm: bool = True
+    vector: bool = False
+    chapter: Optional[str] = None
+
+
+class GraphQAResponse(BaseModel):
+    status: str
+    thread_id: str
+    question: str
+    answer: str
+    grounded: bool
+    generated_by: str = ""
+    citations: List[Citation] = []
+    visual_note: str = ""
+    relevance: Dict[str, Any] = {}
+    verification: Dict[str, Any] = {}
+    trace: List[Dict[str, Any]] = []
+    usage: Dict[str, Any] = {}
