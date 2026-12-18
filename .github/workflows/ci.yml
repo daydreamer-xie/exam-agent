@@ -45,10 +45,11 @@ jobs:
         run: |
           mkdir -p "$EXAM_AGENT_DATA"
           # 以下套件不依赖私有教材/真题数据；依赖数据的用例会自动跳过。
-          # test_api.py / test_paragraph_db.py 需要本地构建的 data/ 与题库 DB，
-          # 仓库不包含受版权保护的资料，因此不在 CI 中运行。
+          # test_api.py / test_users.py / test_paragraph_db.py 需要由本地
+          # data/<cert>/<subject>/raw/ 资料构建出的题库（仓库不包含受版权
+          # 保护的资料），在空数据目录下会建出 0 道题，因此不在 CI 中运行。
           for t in test_all test_exam_loader test_extraction test_table_structurer \
-                   test_security test_users test_predictor test_graph; do
+                   test_security test_predictor test_graph; do
             echo "::group::$t"
             python "tests/$t.py"
             echo "::endgroup::"

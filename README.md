@@ -298,7 +298,7 @@ exam_agent/
 │  │  ├─ checkpoint.py       检查点后端（SQLite/内存）+ 运行记录
 │  │  └─ runner.py           ExamGraphRunner 统一门面
 │  └─ utils/text_cleaner.py  文本归一化（保留中文标点与换行结构）
-├─ tests/                    测试套件（10 个脚本：离线 8 个 + 依赖本地数据 2 个）
+├─ tests/                    测试套件（10 个脚本：离线 7 个 + 依赖本地数据 3 个）
 ├─ .github/                  CI 工作流 + Issue / PR 模板
 ├─ docs/                     架构、数据来源、安全部署、提取与 OCR 说明
 ├─ LICENSE                   MIT
@@ -592,7 +592,7 @@ python -m src.api.app [--host 127.0.0.1] [--port 8000] [--reload]   启动 Web �
 .\.venv\Scripts\python.exe tests\test_table_structurer.py  # 13 项：扫描件表格结构还原
 .\.venv\Scripts\python.exe tests\test_graph.py             # 15 项：LangGraph 图/检查点/问答拒答
 .\.venv\Scripts\python.exe tests\test_api.py               # 17 项：Web 层核心接口（需本地数据）
-.\.venv\Scripts\python.exe tests\test_users.py             # 16 项：证书扩充/用户进度/SSE 流式
+.\.venv\Scripts\python.exe tests\test_users.py             # 16 项：证书扩充/用户进度/SSE 流式（需本地数据）
 .\.venv\Scripts\python.exe tests\test_predictor.py         #  5 项：预测（离线）
 .\.venv\Scripts\python.exe tests\test_exam_loader.py       #  5 项：解析（含选项硬断言）
 .\.venv\Scripts\python.exe tests\test_security.py          #  8 项：鉴权/限流/启动守卫
@@ -600,15 +600,16 @@ python -m src.api.app [--host 127.0.0.1] [--port 8000] [--reload]   启动 Web �
 ```
 
 GitHub Actions（[.github/workflows/ci.yml](.github/workflows/ci.yml)）使用精简依赖
-[requirements-ci.txt](requirements-ci.txt) 运行**离线 8 个套件**；仓库不包含教材/真题，
-依赖私有数据的 `test_api.py`、`test_paragraph_db.py` 不在 CI 中运行。
+[requirements-ci.txt](requirements-ci.txt) 运行**离线 7 个套件**；仓库不包含教材/真题，
+依赖私有数据的 `test_api.py`、`test_users.py`、`test_paragraph_db.py` 不在 CI 中运行。
 
 `test_paragraph_db.py` 依赖已建库（`python -m src.cli db build --cert 一建`）；
 其余测试各自构建独立测试数据，可重复运行。
 
 `test_api.py` 与 `test_users.py` 各自构建独立数据库（`_api_test_data/`、
 `_user_test_data/`），**不触碰 `data/`**，可用 `API_TEST_DATA` /
-`USER_TEST_DATA` 改路径。
+`USER_TEST_DATA` 改路径；但两者仍从 `data/<cert>/<subject>/raw/` 读取原始
+资料来建库，空数据目录下只能建出 0 道题，因此需要本地有资料才能通过。
 
 > **为什么旧测试没能发现问题**：旧的 `test_basic_parse` 把四个选项写在
 > 同一行且以 `A` 开头，旧解析器只产出 1 个选项，但测试**没有断言 options**，

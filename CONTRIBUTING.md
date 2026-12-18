@@ -57,13 +57,13 @@ Copy-Item .env.example .env   # 填入 DEEPSEEK_API_KEY（仅 AI 功能需要）
 .\.venv\Scripts\python.exe tests\test_extraction.py
 .\.venv\Scripts\python.exe tests\test_table_structurer.py
 .\.venv\Scripts\python.exe tests\test_security.py
-.\.venv\Scripts\python.exe tests\test_users.py
 .\.venv\Scripts\python.exe tests\test_predictor.py
 .\.venv\Scripts\python.exe tests\test_graph.py
 
 # 需要本地已构建数据（data/ 或题库 DB）
 .\.venv\Scripts\python.exe tests\test_paragraph_db.py
 .\.venv\Scripts\python.exe tests\test_api.py
+.\.venv\Scripts\python.exe tests\test_users.py
 ```
 
 要求：
