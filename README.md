@@ -1,8 +1,26 @@
 # 智能备考系统（Exam Agent）
 
+[![CI](https://github.com/daydreamer-xie/exam-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/daydreamer-xie/exam-agent/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![Python 3.12+](https://img.shields.io/badge/Python-3.12%2B-blue.svg)](https://www.python.org/)
+[![LangGraph](https://img.shields.io/badge/Orchestration-LangGraph-1f6feb.svg)](docs/LangGraph架构说明.md)
+[![FastAPI](https://img.shields.io/badge/API-FastAPI-009688.svg)](src/api/app.py)
+
+> 把教材、历年真题与个人测评变成**可核验**的考点预测与学习计划：
+> 预测必须落在教材段落上，问答必须给出引用，证据不足就明说，AI 接口可零费用降级运行。
+
 基于多 Agent 协作的**考证智能备考系统**：把投喂的多格式文档（Word/PDF/TXT）提取、
 切分、归档成**按证书类型与科目分层**的数据库，在**官方教材范围约束**下结合历年真题
 推理预测次年考点，并根据用户水平测评结果生成个性化学习计划。
+
+### 亮点速览
+
+- **教材约束预测**：段落级预测要求模型用 `P1..Pn` 引用候选段落，回填真实 `paragraph_id`，编造不存在的段落会被直接丢弃；
+- **LangGraph 状态图编排**：学习闭环（预测→测评→计划）与问答各一张状态图，显式降级路径、计划质量门禁回退、SQLite 检查点与 `interrupt/resume` 人工介入；
+- **可解释的个性化**：时间分配 = 预测热度 × 掌握度缺口，阶段小时数与总预算可校验（不依赖模型"自觉"）；
+- **Corrective RAG 问答**：确定性查询词覆盖率判定证据相关性，不达标先改写查询、仍不达标则明确拒答；
+- **零费用可用**：所有 AI 接口支持 `use_llm=false`，未配置 Key 也能获得检索证据、统计基线预测与时间分配表；
+- **工程质量**：10 个测试套件、密钥拦截 pre-commit 钩子、API 令牌鉴权 + 速率限制 + 启动守卫。
 
 当前内置**一级建造师**（管理 / 法规 / 经济 / 机电，2021–2025 真题 1575 道、
 教材分块 3393 块），并已注册二建 / 造价 / 消防的科目结构，新增证书只需加一段配置。
@@ -280,7 +298,11 @@ exam_agent/
 │  │  ├─ checkpoint.py       检查点后端（SQLite/内存）+ 运行记录
 │  │  └─ runner.py           ExamGraphRunner 统一门面
 │  └─ utils/text_cleaner.py  文本归一化（保留中文标点与换行结构）
-├─ tests/                    测试套件（58 项回归测试，含 test_graph.py 15 项）
+├─ tests/                    测试套件（10 个脚本：离线 8 个 + 依赖本地数据 2 个）
+├─ .github/                  CI 工作流 + Issue / PR 模板
+├─ docs/                     架构、数据来源、安全部署、提取与 OCR 说明
+├─ LICENSE                   MIT
+├─ CONTRIBUTING.md / SECURITY.md / CODE_OF_CONDUCT.md / CHANGELOG.md
 └─ data/
    ├─ <证书>/<科目>/raw/{textbook,exams}/       原始文档
    └─ <证书>/<科目>/processed/{textbook,exams}/ 分块与结构化结果
@@ -568,13 +590,18 @@ python -m src.api.app [--host 127.0.0.1] [--port 8000] [--reload]   启动 Web �
 .\.venv\Scripts\python.exe tests\test_all.py               # 18 项：解析/检索/分配/证书
 .\.venv\Scripts\python.exe tests\test_extraction.py        # 15 项：结构保留/去噪/OCR/分块
 .\.venv\Scripts\python.exe tests\test_table_structurer.py  # 13 项：扫描件表格结构还原
-.\.venv\Scripts\python.exe tests\test_api.py               # 17 项：Web 层核心接口
+.\.venv\Scripts\python.exe tests\test_graph.py             # 15 项：LangGraph 图/检查点/问答拒答
+.\.venv\Scripts\python.exe tests\test_api.py               # 17 项：Web 层核心接口（需本地数据）
 .\.venv\Scripts\python.exe tests\test_users.py             # 16 项：证书扩充/用户进度/SSE 流式
 .\.venv\Scripts\python.exe tests\test_predictor.py         #  5 项：预测（离线）
 .\.venv\Scripts\python.exe tests\test_exam_loader.py       #  5 项：解析（含选项硬断言）
 .\.venv\Scripts\python.exe tests\test_security.py          #  8 项：鉴权/限流/启动守卫
-.\.venv\Scripts\python.exe tests\test_paragraph_db.py      # 44 项：段落题库、案例题归因、题型加权、段落级预测
+.\.venv\Scripts\python.exe tests\test_paragraph_db.py      # 44 项：段落题库、案例题归因、题型加权、段落级预测（需本地数据）
 ```
+
+GitHub Actions（[.github/workflows/ci.yml](.github/workflows/ci.yml)）使用精简依赖
+[requirements-ci.txt](requirements-ci.txt) 运行**离线 8 个套件**；仓库不包含教材/真题，
+依赖私有数据的 `test_api.py`、`test_paragraph_db.py` 不在 CI 中运行。
 
 `test_paragraph_db.py` 依赖已建库（`python -m src.cli db build --cert 一建`）；
 其余测试各自构建独立测试数据，可重复运行。
@@ -621,3 +648,32 @@ python -m src.api.app [--host 127.0.0.1] [--port 8000] [--reload]   启动 Web �
 | `CHUNK_SIZE` / `CHUNK_OVERLAP` | `700` / `120` | 分块参数 |
 | `RETRIEVAL_TOP_K` / `RRF_K` | `8` / `60` | 检索参数 |
 | `ENABLE_VECTOR_SEARCH` | `1` | 设 0 则只用 BM25 |
+
+---
+
+## 参与贡献
+
+欢迎提交 Issue 与 PR：
+
+- 开发环境、测试要求与提交规范见 [CONTRIBUTING.md](CONTRIBUTING.md)；
+- 社区行为准则见 [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)；
+- 安全漏洞请按 [SECURITY.md](SECURITY.md) 私密报告，**不要**公开提 Issue；
+- 版本变更记录见 [CHANGELOG.md](CHANGELOG.md)。
+
+克隆后请先启用密钥拦截钩子：
+
+```bash
+git config core.hooksPath .githooks
+```
+
+## 免责声明
+
+- 本项目是**非官方**开源学习工具，与任何考试主管部门、教材出版机构无关；
+- 仓库**不包含**任何教材、真题等受版权保护的资料，使用者需自行准备合法来源的资料；
+- 考点预测基于历年真题统计与教材内容推理，**不构成命题承诺**，仅供备考参考；
+- 大模型生成内容可能存在错误，请以官方教材与真题答案为准；
+- 使用本项目产生的任何后果由使用者自行承担。
+
+## 许可证
+
+[MIT License](LICENSE) © 2026 daydreamer-xie

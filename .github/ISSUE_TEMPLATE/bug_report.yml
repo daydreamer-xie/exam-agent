@@ -1,0 +1,68 @@
+name: 缺陷报告
+description: 报告可复现的 bug（请勿粘贴真实 API Key / Token / 私有数据）
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈！提交前请确认：
+        - 已搜索过 [Issues](https://github.com/daydreamer-xie/exam-agent/issues) 没有重复问题；
+        - 日志与配置已**脱敏**（不要包含 `sk-` 密钥、`API_AUTH_TOKEN`、教材原文等）。
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: 问题描述
+      description: 发生了什么？期望的行为是什么？
+      placeholder: 例如：执行 `python -m src.cli graph ...` 时报错，期望返回计划。
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: 复现步骤
+      description: 最小可复现命令 / 代码 / 输入数据说明（不需要上传受版权保护的教材/真题）
+      placeholder: |
+        1. 执行 ...
+        2. 输入 ...
+        3. 看到 ...
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: 报错日志（已脱敏）
+      description: 粘贴关键堆栈或输出；请删除密钥与个人数据
+      render: shell
+  - type: dropdown
+    id: area
+    attributes:
+      label: 影响模块
+      multiple: true
+      options:
+        - 数据提取 / 解析（loaders）
+        - 检索 / 问答（retriever / answer / qa_graph）
+        - 考点预测（predictor / paragraph_predictor）
+        - 测评 / 学习计划（evaluator / planner / study_graph）
+        - LangGraph 编排 / 检查点（src/graph）
+        - Web API / 页面（src/api）
+        - CLI / 配置
+        - 文档 / 测试
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: 运行环境
+      placeholder: 例如 Windows 11 / Python 3.12.5 / 是否启用 LLM（use_llm）
+    validations:
+      required: true
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: 确认项
+      options:
+        - label: 我已确认内容不含真实密钥、Token 或个人数据
+          required: true
+        - label: 我已在最新 main 分支上复现
+          required: false

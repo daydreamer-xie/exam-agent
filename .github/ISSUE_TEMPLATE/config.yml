@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 安全问题（私密报告）
+    url: https://github.com/daydreamer-xie/exam-agent/security/advisories/new
+    about: 请勿公开提交安全漏洞；使用 GitHub 私密漏洞报告
+  - name: 使用文档与架构说明
+    url: https://github.com/daydreamer-xie/exam-agent/blob/main/docs/LangGraph架构说明.md
+    about: 先查阅 README 与 docs/ 下的说明文档
+  - name: 贡献指南
+    url: https://github.com/daydreamer-xie/exam-agent/blob/main/CONTRIBUTING.md
+    about: 提交 PR 前请阅读开发环境、测试与提交规范
